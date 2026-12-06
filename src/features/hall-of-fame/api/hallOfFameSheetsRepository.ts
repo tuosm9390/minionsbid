@@ -117,7 +117,7 @@ function normalizeArchiveRow(raw: Record<string, unknown>): AuctionArchiveSheetR
   )
   const resultSnapshot: AuctionArchiveSheetTeam[] = Array.isArray(parsedSnapshot)
     ? parsedSnapshot
-        .map((team) => {
+        .map((team): AuctionArchiveSheetTeam => {
           const item = typeof team === 'object' && team !== null ? (team as Record<string, unknown>) : {}
           const rawPlayers = Array.isArray(item.players) ? item.players : []
           const players: AuctionArchiveSheetPlayer[] = rawPlayers.map((player) => {
@@ -130,16 +130,17 @@ function normalizeArchiveRow(raw: Record<string, unknown>): AuctionArchiveSheetR
               sold_price: typeof p.sold_price === 'number' ? p.sold_price : null,
             }
           })
+          const captainMode: AuctionArchiveSheetTeam['captain_mode'] =
+            item.captain_mode === 'COACH_ONLY'
+              ? 'COACH_ONLY'
+              : item.captain_mode === 'IN_ROSTER'
+                ? 'IN_ROSTER'
+                : undefined
           return {
             id: normalizeString(item.id),
             name: normalizeString(item.name),
             leader_name: normalizeString(item.leader_name),
-            captain_mode:
-              item.captain_mode === 'COACH_ONLY'
-                ? 'COACH_ONLY'
-                : item.captain_mode === 'IN_ROSTER'
-                  ? 'IN_ROSTER'
-                  : undefined,
+            captain_mode: captainMode,
             point_balance: typeof item.point_balance === 'number' ? item.point_balance : 0,
             players,
           }
