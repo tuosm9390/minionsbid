@@ -15,6 +15,8 @@ import {
   completeLeagueSchedule,
   createLeagueSchedule,
   deleteLeagueSchedule,
+  importCalendarSheetToSchedule,
+  listAvailableCalendarSheets,
   updateLeagueScheduleDeeplolTournamentName,
   getLeagueScheduleCatalog,
   getLeagueScheduleTimeline,
@@ -236,6 +238,16 @@ export function LeagueScheduleManager() {
     setIsOpen(false),
   );
   const [championDraftsByScheduleId, setChampionDraftsByScheduleId] = useState<Record<string, string>>({});
+  const [calendarSheetName, setCalendarSheetName] = useState("");
+  const [calendarDefaultStartTime, setCalendarDefaultStartTime] = useState("21:30");
+  const [availableCalendarSheets, setAvailableCalendarSheets] = useState<string[]>([]);
+  const [isLoadingCalendarSheets, setIsLoadingCalendarSheets] = useState(false);
+  const [isImportingCalendarSheet, setIsImportingCalendarSheet] = useState(false);
+  const [calendarImportFeedback, setCalendarImportFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+    warnings?: string[];
+  } | null>(null);
   const schedule = timeline?.schedule;
   const previousScheduleIdRef = useRef<string | null>(null);
 
@@ -283,6 +295,7 @@ export function LeagueScheduleManager() {
     previousScheduleIdRef.current = schedule.id;
     setSelectedDateKey(formatDateKey(new Date()));
     setDeeplolTournamentName(schedule.deeplolTournamentName ?? '');
+    setCalendarImportFeedback(null);
   }, [schedule]);
 
   const selectedDay = useMemo(
@@ -330,7 +343,7 @@ export function LeagueScheduleManager() {
   const daySummaries = useMemo(() => {
     const map = new Map<
       string,
-      { total: number; completed: number; labels?: string[] }
+      { total: number; completed: number; labels?: string[]; memos?: string[] }
     >();
     timeline?.days.forEach((day) => {
       map.set(day.dateKey, {
@@ -339,6 +352,7 @@ export function LeagueScheduleManager() {
         labels: day.matches
           .slice(0, 2)
           .map((match) => `${match.homeTeamName} vs ${match.awayTeamName}`),
+        memos: day.memos ?? [],
       });
     });
     return map;
@@ -507,6 +521,72 @@ export function LeagueScheduleManager() {
       setError(err instanceof Error ? err.message : '토너먼트명 수정에 실패했습니다.');
     } finally {
       setIsSavingTournamentName(false);
+    }
+  };
+
+  const handleLoadCalendarSheets = async () => {
+    setIsLoadingCalendarSheets(true);
+    setCalendarImportFeedback(null);
+    try {
+      const result = await listAvailableCalendarSheets(adminCode.trim() || undefined);
+      if (result.error) {
+        setCalendarImportFeedback({ type: "error", message: result.error });
+        return;
+      }
+      const sheets = result.sheets ?? [];
+      setAvailableCalendarSheets(sheets);
+      if (sheets.length > 0 && !calendarSheetName.trim()) {
+        setCalendarSheetName(sheets[0]);
+      }
+      if (sheets.length === 0) {
+        setCalendarImportFeedback({
+          type: "error",
+          message: "불러올 수 있는 달력 시트 탭을 찾지 못했습니다. 탭 이름을 직접 입력해 주세요.",
+        });
+      }
+    } catch (err) {
+      setCalendarImportFeedback({
+        type: "error",
+        message: err instanceof Error ? err.message : "시트 탭 목록 조회에 실패했습니다.",
+      });
+    } finally {
+      setIsLoadingCalendarSheets(false);
+    }
+  };
+
+  const handleImportCalendarSheet = async () => {
+    if (!selectedScheduleId || !calendarSheetName.trim()) return;
+    setIsImportingCalendarSheet(true);
+    setCalendarImportFeedback(null);
+    try {
+      const result = await importCalendarSheetToSchedule({
+        scheduleId: selectedScheduleId,
+        sheetName: calendarSheetName.trim(),
+        defaultStartTime: calendarDefaultStartTime.trim() || "21:30",
+        adminCode: adminCode.trim() || undefined,
+      });
+      if (result.error) {
+        setCalendarImportFeedback({
+          type: "error",
+          message: result.error,
+          warnings: result.skippedWarnings,
+        });
+        return;
+      }
+      setMatchRowsByKey({});
+      await loadTimeline(selectedScheduleId);
+      setCalendarImportFeedback({
+        type: "success",
+        message: `[${result.sheetName ?? calendarSheetName.trim()}] ${result.importedDaysCount ?? 0}일 · ${result.importedMatchesCount ?? 0}경기 · 메모 ${result.importedMemosCount ?? 0}건 반영 완료`,
+        warnings: result.skippedWarnings,
+      });
+    } catch (err) {
+      setCalendarImportFeedback({
+        type: "error",
+        message: err instanceof Error ? err.message : "달력 시트 불러오기에 실패했습니다.",
+      });
+    } finally {
+      setIsImportingCalendarSheet(false);
     }
   };
 
@@ -871,6 +951,99 @@ export function LeagueScheduleManager() {
                           Deeplol 경기의 tournament_name과 정확히 일치하는 경기만 집계합니다. 저장하려면 아래 일정 편집 영역에서 관리자 코드를 먼저 확인해주세요.
                         </p>
                       </div>
+                      <div className="mt-4 border-2 border-black bg-[#f2f9ff] p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label
+                            htmlFor="schedule-calendar-sheet-name"
+                            className="text-fluid-xs font-black uppercase tracking-[0.12em] text-black inline-flex items-center gap-1.5"
+                          >
+                            <CalendarDays size={14} />
+                            구글 시트 달력 불러오기
+                          </label>
+                          <button
+                            type="button"
+                            data-testid="schedule-calendar-sheet-list"
+                            onClick={() => void handleLoadCalendarSheets()}
+                            disabled={isLoadingCalendarSheets || !isAdminVerified}
+                            className="border-2 border-black bg-white px-2.5 py-1 text-fluid-xs font-black hover:bg-minion-yellow transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {isLoadingCalendarSheets ? "조회 중..." : "시트 탭 조회"}
+                          </button>
+                        </div>
+                        {availableCalendarSheets.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {availableCalendarSheets.map((tabName) => (
+                              <button
+                                key={tabName}
+                                type="button"
+                                onClick={() => setCalendarSheetName(tabName)}
+                                className={`border-2 border-black px-2 py-0.5 text-fluid-xs font-black transition-colors ${
+                                  calendarSheetName === tabName
+                                    ? "bg-black text-minion-yellow"
+                                    : "bg-white text-black hover:bg-minion-yellow/50"
+                                }`}
+                              >
+                                {tabName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            id="schedule-calendar-sheet-name"
+                            type="text"
+                            data-testid="schedule-calendar-sheet-name"
+                            value={calendarSheetName}
+                            onChange={(event) => setCalendarSheetName(event.target.value)}
+                            placeholder="달력 시트 탭 이름 (예: 2026_가을야구)"
+                            className="min-w-0 flex-1 border-2 border-black px-3 py-2 bg-white text-fluid-xs font-bold"
+                          />
+                          <input
+                            type="text"
+                            aria-label="기본 경기 시간"
+                            data-testid="schedule-calendar-default-time"
+                            value={calendarDefaultStartTime}
+                            onChange={(event) => setCalendarDefaultStartTime(event.target.value)}
+                            placeholder="21:30"
+                            className="w-full sm:w-24 border-2 border-black px-2.5 py-2 bg-white text-fluid-xs font-bold text-center"
+                          />
+                          <button
+                            type="button"
+                            data-testid="schedule-calendar-sheet-import"
+                            onClick={() => void handleImportCalendarSheet()}
+                            disabled={
+                              isImportingCalendarSheet ||
+                              !isAdminVerified ||
+                              !calendarSheetName.trim()
+                            }
+                            className="border-2 border-black bg-minion-yellow text-black px-3 py-2 text-fluid-xs font-black hover:bg-black hover:text-minion-yellow transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {isImportingCalendarSheet ? "불러오는 중..." : "시트 달력 불러오기"}
+                          </button>
+                        </div>
+                        <p className="text-fluid-xs font-bold text-gray-700">
+                          달력 표의 1 vs 5 매치업은 확정된 팀 배정 번호로 자동 치환되고, 공지·정모·준PO 같은 일정 메모도 함께 반영됩니다.
+                        </p>
+                        {calendarImportFeedback && (
+                          <div
+                            className={`border-2 border-black px-3 py-2 text-fluid-xs font-bold ${
+                              calendarImportFeedback.type === "success"
+                                ? "bg-green-100 text-green-950"
+                                : "bg-red-100 text-red-950"
+                            }`}
+                          >
+                            <p className="font-black">{calendarImportFeedback.message}</p>
+                            {calendarImportFeedback.warnings &&
+                              calendarImportFeedback.warnings.length > 0 && (
+                                <ul className="mt-1.5 list-disc pl-4 space-y-0.5 text-[11px] font-bold">
+                                  {calendarImportFeedback.warnings.map((warning, idx) => (
+                                    <li key={`cal-warn-${idx}`}>{warning}</li>
+                                  ))}
+                                </ul>
+                              )}
+                          </div>
+                        )}
+                      </div>
                       {timeline.schedule.status === "COMPLETED" &&
                         !isAdminVerified && (
                           <div className="mt-4 border-4 border-black bg-red-50 px-4 py-3">
@@ -998,6 +1171,26 @@ export function LeagueScheduleManager() {
             {timeline?.schedule ? (
               <>
                 <div className="space-y-5">
+                  {selectedDay?.memos && selectedDay.memos.length > 0 && (
+                    <div
+                      data-testid="schedule-selected-day-memos"
+                      className="bg-sky-50 border-4 border-black p-4 shadow-[6px_6px_0px_rgba(0,0,0,1)]"
+                    >
+                      <p className="text-fluid-xs font-black uppercase tracking-[0.16em] text-minion-blue">
+                        Calendar Memo · {formatTimelineDate(selectedDateKey)}
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap gap-2">
+                        {selectedDay.memos.map((memo, memoIndex) => (
+                          <span
+                            key={`${selectedDateKey}-detail-memo-${memoIndex}`}
+                            className="inline-block border-2 border-black bg-white px-3 py-1.5 text-fluid-sm font-black text-black"
+                          >
+                            {memo}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <ScheduleMatchDayEditor
                     selectedDateLabel={formatTimelineDate(selectedDateKey)}
                     rows={matchRows}

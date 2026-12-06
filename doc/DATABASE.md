@@ -39,3 +39,9 @@ type TeamAssignmentDocument = {
 - `league_schedules/{scheduleId}`는 일정 메타데이터를 저장한다.
 - `league_schedules/{scheduleId}/match_days/{dateKey}`는 날짜별 경기 배열과 revision을 저장한다.
 - `createLeagueSchedule()`은 archive 연결 시 최종 실제 팀 배정 확정 여부를 서버에서 검증한다.
+
+## Google Sheets (Apps Script) 백엔드 전환
+
+- `GOOGLE_SHEETS_APPS_SCRIPT_URL` 환경 변수를 설정하면 **일정 관리**(`league_schedules`, `match_days`, `deeplol_participants`)와 **명예의 전당**(`hall_of_fame`)이 Google Apps Script Web App(`scripts/apps-script/Code.gs`)을 통해 Google Sheets에 저장된다.
+- 1단계 전환(일정·명예의 전당)에서는 `auction_archives` 조회 시 Google Sheets 탭을 우선 확인하고, Firebase Admin 설정이 있으면 기존 Firestore 아카이브를 자동 병합한다.
+- 실시간 경매 기능의 Google Sheets + Apps Script 전환 계획(2단계, 추후 예정) 및 상세 스키마는 `doc/GOOGLE_SHEETS_MIGRATION.md`에 정리되어 있다.

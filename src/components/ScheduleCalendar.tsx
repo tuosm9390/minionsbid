@@ -67,7 +67,10 @@ export function ScheduleCalendar({
   label: string;
   selectedDate: Date;
   onChange: (date: Date) => void;
-  daySummaries: Map<string, { total: number; completed: number; labels?: string[] }>;
+  daySummaries: Map<
+    string,
+    { total: number; completed: number; labels?: string[]; memos?: string[] }
+  >;
   minDate?: Date;
   maxDate?: Date;
 }) {
@@ -121,6 +124,15 @@ export function ScheduleCalendar({
           const dateKey = cell ? formatDateKey(cell) : "";
           const summary = cell ? daySummaries.get(dateKey) : null;
           const disabledByRange = cell ? isOutsideRange(cell, minDate, maxDate) : true;
+          const matchBadges =
+            summary && summary.total > 0
+              ? summary.labels && summary.labels.length > 0
+                ? summary.labels.slice(0, 2)
+                : [`${summary.completed}/${summary.total}`]
+              : [];
+          const memoSlots = Math.max(0, 2 - matchBadges.length);
+          const memoBadges =
+            summary?.memos && memoSlots > 0 ? summary.memos.slice(0, memoSlots) : [];
           return (
             <button
               key={`${cell?.toISOString() ?? "empty"}-${index}`}
@@ -138,21 +150,26 @@ export function ScheduleCalendar({
               }`}
             >
               <span>{cell?.getDate() ?? ""}</span>
-              {summary && summary.total > 0 && (
+              {(matchBadges.length > 0 || memoBadges.length > 0) && (
                 <div className="absolute inset-x-1 bottom-1 flex flex-col gap-0.5">
-                  {(summary.labels && summary.labels.length > 0
-                    ? summary.labels.slice(0, 2)
-                    : [`${summary.completed}/${summary.total}`]
-                  ).map((labelText, labelIndex) => (
+                  {matchBadges.map((labelText, labelIndex) => (
                     <span
-                      key={`${dateKey}-${labelIndex}-${labelText}`}
+                      key={`${dateKey}-match-${labelIndex}-${labelText}`}
                       className={`block truncate px-1.5 py-0.5 text-fluid-xs leading-none border border-black ${
-                        summary.completed === summary.total
+                        summary && summary.completed === summary.total
                           ? "bg-green-500 text-white"
                           : "bg-minion-yellow text-black"
                       }`}
                     >
                       {labelText}
+                    </span>
+                  ))}
+                  {memoBadges.map((memoText, memoIndex) => (
+                    <span
+                      key={`${dateKey}-memo-${memoIndex}-${memoText}`}
+                      className="block truncate px-1.5 py-0.5 text-fluid-xs leading-none border border-dashed border-black bg-sky-100 text-black"
+                    >
+                      {memoText}
                     </span>
                   ))}
                 </div>

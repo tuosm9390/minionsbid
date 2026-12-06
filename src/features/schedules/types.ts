@@ -84,6 +84,31 @@ export interface LeagueScheduleDay {
   dateKey: string;
   dateLabel: string;
   matches: LeagueScheduleMatch[];
+  memos?: string[];
+}
+
+export interface CalendarSheetImportedMatch {
+  startsAt: string;
+  homeTeamName: string;
+  awayTeamName: string;
+  stageLabel: string;
+  rawText: string;
+}
+
+export interface CalendarSheetImportedDay {
+  dateKey: string;
+  stageLabel: string;
+  matches: CalendarSheetImportedMatch[];
+  memos: string[];
+}
+
+export interface ImportCalendarSheetResult {
+  error?: string;
+  sheetName?: string;
+  importedDaysCount?: number;
+  importedMatchesCount?: number;
+  importedMemosCount?: number;
+  skippedWarnings?: string[];
 }
 
 export interface LeagueRosterPlayer {

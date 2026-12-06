@@ -2,6 +2,20 @@
 
 import { adminDb } from '@/lib/firebaseAdmin'
 import { FieldValue } from 'firebase-admin/firestore'
+import {
+  hasFirebaseAdminEnvConfig,
+  isGoogleSheetsBackendEnabled,
+} from '@/lib/googleSheetsClient'
+import {
+  deleteHallOfFameEntryInSheets,
+  getAuctionArchiveFromSheets,
+  listAuctionArchivesFromSheets,
+  listHallOfFameEntriesFromSheets,
+  registerHallOfFameEntryInSheets,
+  updateAuctionArchiveTeamAssignmentInSheets,
+  upsertAuctionArchiveInSheets,
+  type AuctionArchiveSheetRecord,
+} from './hallOfFameSheetsRepository'
 import type {
   HallOfFameEntry,
   HallOfFameRegistrationPayload,
@@ -103,6 +117,107 @@ function mapAuctionArchive(
   }
 }
 
+function mapFirestoreArchiveToSheetRecord(
+  id: string,
+  data: Record<string, unknown>,
+): AuctionArchiveSheetRecord {
+  return {
+    id,
+    room_id: normalizeText(data.room_id),
+    room_name: normalizeText(data.room_name),
+    schedule_id: normalizeText(data.schedule_id) || null,
+    schedule_name: normalizeText(data.schedule_name) || null,
+    linked_auction_id: normalizeText(data.linked_auction_id) || null,
+    linked_league_name: normalizeText(data.linked_league_name) || null,
+    room_created_at: toIsoString(data.room_created_at) || null,
+    closed_at: toIsoString(data.closed_at),
+    team_assignment:
+      typeof data.team_assignment === 'object' && data.team_assignment !== null
+        ? (toSerializable(data.team_assignment) as AuctionArchiveSheetRecord['team_assignment'])
+        : null,
+    result_snapshot: Array.isArray(data.result_snapshot)
+      ? (toSerializable(data.result_snapshot) as AuctionArchiveSheetRecord['result_snapshot'])
+      : [],
+  }
+}
+
+function mapSheetArchiveToHof(record: AuctionArchiveSheetRecord): AuctionArchiveForHof {
+  return {
+    id: record.id,
+    room_id: record.room_id,
+    room_name: record.room_name,
+    closed_at: record.closed_at,
+    team_assignment: record.team_assignment,
+    result_snapshot: record.result_snapshot.map((team) => ({
+      id: team.id,
+      name: team.name,
+      leader_name: team.leader_name,
+      captain_mode: team.captain_mode,
+      point_balance: team.point_balance,
+      players: team.players.map((player) => ({
+        name: player.name,
+        sold_price: player.sold_price,
+      })),
+    })),
+  }
+}
+
+async function listMergedArchivesForSheetsMode(): Promise<AuctionArchiveSheetRecord[]> {
+  const sheetArchives = await listAuctionArchivesFromSheets()
+  const byId = new Map<string, AuctionArchiveSheetRecord>(
+    sheetArchives.map((archive) => [archive.id, archive]),
+  )
+
+  if (hasFirebaseAdminEnvConfig()) {
+    try {
+      const firestoreSnapshot = await adminDb.collection('auction_archives').get()
+      for (const doc of firestoreSnapshot.docs) {
+        if (!byId.has(doc.id)) {
+          byId.set(doc.id, mapFirestoreArchiveToSheetRecord(doc.id, doc.data()))
+        }
+      }
+    } catch (error) {
+      console.warn('[hall-of-fame] Firestore hybrid archive fallback skipped', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return Array.from(byId.values()).sort((left, right) => {
+    const leftTime = Date.parse(left.closed_at) || 0
+    const rightTime = Date.parse(right.closed_at) || 0
+    return rightTime - leftTime
+  })
+}
+
+async function findArchiveForSheetsMode(
+  archiveId: string,
+): Promise<{ archive: AuctionArchiveSheetRecord; source: 'sheets' | 'firestore' } | null> {
+  const sheetArchive = await getAuctionArchiveFromSheets(archiveId)
+  if (sheetArchive) {
+    return { archive: sheetArchive, source: 'sheets' }
+  }
+
+  if (hasFirebaseAdminEnvConfig()) {
+    try {
+      const doc = await adminDb.collection('auction_archives').doc(archiveId).get()
+      if (doc.exists) {
+        return {
+          archive: mapFirestoreArchiveToSheetRecord(doc.id, doc.data() ?? {}),
+          source: 'firestore',
+        }
+      }
+    } catch (error) {
+      console.warn('[hall-of-fame] Firestore archive lookup skipped', {
+        archiveId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return null
+}
+
 function verifyAdminCode(code: string): { error?: string } {
   const adminCode = process.env.HALL_OF_FAME_ADMIN_CODE
   if (!adminCode || code !== adminCode) {
@@ -113,6 +228,10 @@ function verifyAdminCode(code: string): { error?: string } {
 
 export async function getHallOfFameEntries(): Promise<HallOfFameEntry[]> {
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      return await listHallOfFameEntriesFromSheets()
+    }
+
     const snapshot = await adminDb
       .collection('hall_of_fame')
       .orderBy('registered_at', 'desc')
@@ -144,6 +263,22 @@ export async function getHallOfFameEntries(): Promise<HallOfFameEntry[]> {
 
 export async function getAuctionArchivesForHof(): Promise<AuctionArchiveForHof[]> {
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const [entries, archives] = await Promise.all([
+        listHallOfFameEntriesFromSheets(),
+        listMergedArchivesForSheetsMode(),
+      ])
+      const excludedArchiveIds = new Set(
+        entries
+          .map((entry) => entry.archive_id)
+          .filter((archiveId) => archiveId.trim().length > 0),
+      )
+      return archives
+        .filter((archive) => !excludedArchiveIds.has(archive.id))
+        .slice(0, 50)
+        .map(mapSheetArchiveToHof)
+    }
+
     const [excludedArchiveIds, snapshot] = await Promise.all([
       getHallOfFameArchiveIdSet(),
       adminDb.collection('auction_archives').orderBy('closed_at', 'desc').limit(50).get(),
@@ -159,6 +294,11 @@ export async function getAuctionArchivesForHof(): Promise<AuctionArchiveForHof[]
 
 export async function getVisibleAuctionArchives(): Promise<AuctionArchiveForHof[]> {
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const archives = await listMergedArchivesForSheetsMode()
+      return archives.slice(0, 20).map(mapSheetArchiveToHof)
+    }
+
     const snapshot = await adminDb
       .collection('auction_archives')
       .get()
@@ -215,6 +355,51 @@ export async function updateAuctionArchiveTeamAssignment(
   }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const found = await findArchiveForSheetsMode(archiveId)
+      if (!found) return { error: '아카이브를 찾을 수 없습니다.' }
+
+      const teamIds = new Set(
+        found.archive.result_snapshot.map((team) => normalizeText(team.id)).filter(Boolean),
+      )
+      if (
+        teamIds.size !== assignments.length ||
+        assignments.some((assignment) => !teamIds.has(assignment.auctionTeamId))
+      ) {
+        return { error: '아카이브의 모든 팀을 정확히 한 번씩 배정해주세요.' }
+      }
+
+      const normalizedAssignments = assignments.map((assignment) => ({
+        auction_team_id: assignment.auctionTeamId,
+        assigned_team_id: assignment.assignedTeamId,
+        status: assignment.status,
+      }))
+      const nextTeamAssignment = {
+        status: 'CONFIRMED' as const,
+        updated_at: new Date().toISOString(),
+        assignments: normalizedAssignments,
+      }
+
+      if (found.source === 'sheets') {
+        await updateAuctionArchiveTeamAssignmentInSheets(archiveId, nextTeamAssignment)
+      } else {
+        await upsertAuctionArchiveInSheets({
+          ...found.archive,
+          team_assignment: nextTeamAssignment,
+        })
+        if (hasFirebaseAdminEnvConfig()) {
+          await adminDb.collection('auction_archives').doc(archiveId).update({
+            team_assignment: {
+              status: 'CONFIRMED',
+              updated_at: FieldValue.serverTimestamp(),
+              assignments: normalizedAssignments,
+            },
+          })
+        }
+      }
+      return {}
+    }
+
     const archiveRef = adminDb.collection('auction_archives').doc(archiveId)
     const archiveSnapshot = await archiveRef.get()
     if (!archiveSnapshot.exists) return { error: '아카이브를 찾을 수 없습니다.' }
@@ -262,6 +447,46 @@ export async function registerHallOfFameEntry(
   if (!teamId && !teamName) return { error: '우승팀을 선택해주세요.' }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const existingEntries = await listHallOfFameEntriesFromSheets()
+      if (
+        existingEntries.some(
+          (entry) => entry.archive_id === archiveId || entry.id === `archive:${archiveId}`,
+        )
+      ) {
+        return { error: '이미 명예의 전당에 등록된 경매입니다.' }
+      }
+
+      const found = await findArchiveForSheetsMode(archiveId)
+      if (!found) {
+        return { error: '등록할 경매 기록을 찾을 수 없습니다.' }
+      }
+
+      const winningTeam = found.archive.result_snapshot.find((team) =>
+        teamId ? normalizeText(team.id) === teamId : normalizeText(team.name) === teamName,
+      )
+      if (!winningTeam) {
+        return { error: '우승팀 정보를 찾을 수 없습니다.' }
+      }
+
+      await registerHallOfFameEntryInSheets({
+        id: `archive:${archiveId}`,
+        archive_id: archiveId,
+        room_id: found.archive.room_id,
+        season_name:
+          seasonName ||
+          normalizeText(found.archive.room_name) ||
+          normalizeText(found.archive.schedule_name) ||
+          '이름 없는 리그',
+        season_label: seasonLabel || null,
+        winning_team_name: normalizeText(winningTeam.name),
+        winning_team_leader: normalizeText(winningTeam.leader_name),
+        winning_team_players: normalizeHofPlayers(winningTeam.players),
+        won_at: found.archive.closed_at,
+      })
+      return {}
+    }
+
     if (await hasHallOfFameEntryForArchive(archiveId)) {
       return { error: '이미 명예의 전당에 등록된 경매입니다.' }
     }
@@ -329,6 +554,11 @@ export async function deleteHallOfFameEntry(
   if (error) return { error }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      await deleteHallOfFameEntryInSheets(entryId)
+      return {}
+    }
+
     await adminDb.collection('hall_of_fame').doc(entryId).delete()
     return {}
   } catch (err) {

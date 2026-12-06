@@ -2,10 +2,38 @@
 
 import { Timestamp, FieldValue } from 'firebase-admin/firestore'
 import { adminDb } from '@/lib/firebaseAdmin'
+import {
+  getGoogleSheetsBackendConfig,
+  hasFirebaseAdminEnvConfig,
+  isGoogleSheetsBackendEnabled,
+} from '@/lib/googleSheetsClient'
+import {
+  getAuctionArchiveFromSheets,
+  listAuctionArchivesFromSheets,
+  listHallOfFameEntriesFromSheets,
+  type AuctionArchiveSheetRecord,
+} from '@/features/hall-of-fame/api/hallOfFameSheetsRepository'
+import {
+  completeLeagueScheduleInSheets,
+  createLeagueScheduleInSheets,
+  deleteLeagueScheduleInSheets,
+  getLeagueScheduleFromSheets,
+  getLeagueScheduleMatchDaysFromSheets,
+  listCalendarSheetsFromSheets,
+  listDeeplolParticipantsFromSheets,
+  listLeagueSchedulesFromSheets,
+  readCalendarGridFromSheets,
+  saveDeeplolParticipantsInSheets,
+  saveLeagueScheduleDayInSheets,
+  saveLeagueScheduleDaysBatchInSheets,
+  updateLeagueScheduleTournamentNameInSheets,
+} from './scheduleSheetsRepository'
+import { parseCalendarGrid } from '../utils/calendarSheetParser'
 import { fetchDeeplolMembers } from '@/features/deeplol/deeplolClient'
 import type { DeeplolMember } from '@/features/deeplol/types'
 import type {
   CreateLeagueSchedulePayload,
+  ImportCalendarSheetResult,
   LeagueDeeplolParticipant,
   LeagueRosterPlayer,
   LeagueRosterSourceType,
@@ -277,6 +305,9 @@ function matchToClient(match: Record<string, unknown>): LeagueScheduleMatch {
 }
 
 async function getScheduleById(scheduleId: string): Promise<LeagueScheduleItem | null> {
+  if (isGoogleSheetsBackendEnabled()) {
+    return getLeagueScheduleFromSheets(scheduleId)
+  }
   const doc = await adminDb.collection('league_schedules').doc(scheduleId).get()
   if (!doc.exists) return null
   return mapScheduleDoc(doc)
@@ -324,6 +355,14 @@ function prependCaptainToRoster(
 }
 
 async function getHallOfFameArchiveIdSet(): Promise<Set<string>> {
+  if (isGoogleSheetsBackendEnabled()) {
+    const entries = await listHallOfFameEntriesFromSheets()
+    return new Set(
+      entries
+        .map((entry) => entry.archive_id)
+        .filter((archiveId) => archiveId.trim().length > 0),
+    )
+  }
   const snapshot = await adminDb.collection('hall_of_fame').get()
   return new Set(
     snapshot.docs
@@ -452,7 +491,218 @@ function loadRosterTeamsFromArchiveDoc(
     .filter((team): team is LeagueRosterTeam => team !== null)
 }
 
+function loadRosterTeamsFromSheetArchive(
+  archive: AuctionArchiveSheetRecord,
+  fallbackName: string,
+): LeagueRosterTeam[] {
+  const scheduleName =
+    normalizeText(archive.schedule_name || archive.room_name) || fallbackName
+  return archive.result_snapshot
+    .map((team) =>
+      mapArchiveRosterTeam(
+        archive.id,
+        scheduleName,
+        team as unknown as Record<string, unknown>,
+      ),
+    )
+    .filter((team): team is LeagueRosterTeam => team !== null)
+}
+
+async function listMergedArchivesForScheduleSheets(): Promise<AuctionArchiveSheetRecord[]> {
+  const sheetArchives = await listAuctionArchivesFromSheets()
+  const byId = new Map<string, AuctionArchiveSheetRecord>(
+    sheetArchives.map((archive) => [archive.id, archive]),
+  )
+
+  if (hasFirebaseAdminEnvConfig()) {
+    try {
+      const archiveSnapshot = await adminDb.collection('auction_archives').get()
+      for (const doc of archiveSnapshot.docs) {
+        if (byId.has(doc.id)) continue
+        const data = doc.data()
+        byId.set(doc.id, {
+          id: doc.id,
+          room_id: normalizeText(data.room_id),
+          room_name: normalizeText(data.room_name),
+          schedule_id: normalizeText(data.schedule_id) || null,
+          schedule_name: normalizeText(data.schedule_name) || null,
+          linked_auction_id: normalizeText(data.linked_auction_id) || null,
+          linked_league_name: normalizeText(data.linked_league_name) || null,
+          room_created_at: toIsoString(data.room_created_at),
+          closed_at: toIsoString(data.closed_at) ?? '',
+          team_assignment:
+            typeof data.team_assignment === 'object' && data.team_assignment !== null
+              ? (data.team_assignment as AuctionArchiveSheetRecord['team_assignment'])
+              : null,
+          result_snapshot: Array.isArray(data.result_snapshot)
+            ? (data.result_snapshot as AuctionArchiveSheetRecord['result_snapshot'])
+            : [],
+        })
+      }
+    } catch (error) {
+      console.warn('[schedules] Firestore hybrid archive fallback skipped', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return Array.from(byId.values())
+}
+
+async function findArchiveDataForScheduleSheets(
+  archiveId: string,
+): Promise<Record<string, unknown> | null> {
+  const sheetArchive = await getAuctionArchiveFromSheets(archiveId)
+  if (sheetArchive) {
+    return sheetArchive as unknown as Record<string, unknown>
+  }
+
+  if (hasFirebaseAdminEnvConfig()) {
+    try {
+      const archiveSnap = await adminDb.collection('auction_archives').doc(archiveId).get()
+      if (archiveSnap.exists) {
+        return (archiveSnap.data() ?? {}) as Record<string, unknown>
+      }
+    } catch (error) {
+      console.warn('[schedules] Firestore archive lookup skipped', {
+        archiveId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return null
+}
+
+async function loadRosterTeamsInSheetsMode(
+  schedule: LeagueScheduleItem,
+): Promise<LeagueRosterTeam[]> {
+  if (schedule.rosterSourceType === 'room' && schedule.rosterSourceId && hasFirebaseAdminEnvConfig()) {
+    try {
+      const roomDoc = await adminDb.collection('rooms').doc(schedule.rosterSourceId).get()
+      const roomTeams = await loadRosterTeamsFromRoomDoc(roomDoc, schedule.name)
+      if (roomTeams.length > 0) return roomTeams
+    } catch (error) {
+      console.warn('[schedules] Firestore room roster lookup skipped', {
+        roomId: schedule.rosterSourceId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  if (schedule.rosterSourceType === 'archive' && schedule.rosterSourceId) {
+    const sheetArchive = await getAuctionArchiveFromSheets(schedule.rosterSourceId)
+    if (sheetArchive) {
+      const archiveTeams = loadRosterTeamsFromSheetArchive(sheetArchive, schedule.name)
+      if (archiveTeams.length > 0) return archiveTeams
+    }
+    if (hasFirebaseAdminEnvConfig()) {
+      try {
+        const archiveDoc = await adminDb
+          .collection('auction_archives')
+          .doc(schedule.rosterSourceId)
+          .get()
+        const archiveTeams = loadRosterTeamsFromArchiveDoc(archiveDoc, schedule.name)
+        if (archiveTeams.length > 0) return archiveTeams
+      } catch (error) {
+        console.warn('[schedules] Firestore archive roster lookup skipped', {
+          archiveId: schedule.rosterSourceId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  }
+
+  if (schedule.linkedAuctionId) {
+    const legacySheetArchive = await getAuctionArchiveFromSheets(schedule.linkedAuctionId)
+    if (legacySheetArchive) {
+      const archiveTeams = loadRosterTeamsFromSheetArchive(legacySheetArchive, schedule.name)
+      if (archiveTeams.length > 0) return archiveTeams
+    }
+    if (hasFirebaseAdminEnvConfig()) {
+      try {
+        const legacyArchiveDoc = await adminDb
+          .collection('auction_archives')
+          .doc(schedule.linkedAuctionId)
+          .get()
+        const legacyArchiveTeams = loadRosterTeamsFromArchiveDoc(legacyArchiveDoc, schedule.name)
+        if (legacyArchiveTeams.length > 0) return legacyArchiveTeams
+      } catch (error) {
+        console.warn('[schedules] Firestore legacy archive lookup skipped', {
+          archiveId: schedule.linkedAuctionId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  }
+
+  const rosterMap = new Map<string, LeagueRosterTeam>()
+  const [excludedArchiveIds, archives] = await Promise.all([
+    getHallOfFameArchiveIdSet(),
+    listMergedArchivesForScheduleSheets(),
+  ])
+  const hasLinkedAuction = Boolean(schedule.linkedAuctionId)
+  const hasLinkedLeague = Boolean(schedule.linkedLeagueName)
+
+  if (hasFirebaseAdminEnvConfig()) {
+    try {
+      const rooms = await adminDb.collection('rooms').get()
+      for (const roomDoc of rooms.docs) {
+        const roomData = roomDoc.data()
+        const scheduleId = normalizeText(roomData.schedule_id)
+        const linkedAuctionId = normalizeText(roomData.linked_auction_id)
+        const linkedLeagueName = normalizeLeagueName(roomData.linked_league_name)
+        const scheduleName = normalizeText(roomData.schedule_name)
+        const matchesSchedule = hasLinkedAuction
+          ? linkedAuctionId === schedule.linkedAuctionId
+          : hasLinkedLeague
+            ? linkedLeagueName === schedule.linkedLeagueName ||
+              scheduleName === schedule.linkedLeagueName
+            : scheduleId === schedule.id || scheduleName === schedule.name
+
+        if (!matchesSchedule) continue
+        const roomTeams = await loadRosterTeamsFromRoomDoc(roomDoc, schedule.name)
+        roomTeams.forEach((team) => {
+          rosterMap.set(team.name, team)
+        })
+      }
+    } catch (error) {
+      console.warn('[schedules] Firestore rooms roster scan skipped', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  archives.forEach((archive) => {
+    if (excludedArchiveIds.has(archive.id)) return
+
+    const scheduleId = normalizeText(archive.schedule_id)
+    const linkedAuctionId = normalizeText(archive.linked_auction_id)
+    const linkedLeagueName = normalizeLeagueName(archive.linked_league_name)
+    const scheduleName = normalizeText(archive.schedule_name || archive.room_name)
+    const matchesSchedule = hasLinkedAuction
+      ? linkedAuctionId === schedule.linkedAuctionId || archive.id === schedule.linkedAuctionId
+      : hasLinkedLeague
+        ? linkedLeagueName === schedule.linkedLeagueName ||
+          scheduleName === schedule.linkedLeagueName
+        : scheduleId === schedule.id || scheduleName === schedule.name
+
+    if (!matchesSchedule) return
+
+    loadRosterTeamsFromSheetArchive(archive, scheduleName || schedule.name).forEach((team) => {
+      if (rosterMap.has(team.name)) return
+      rosterMap.set(team.name, team)
+    })
+  })
+
+  return Array.from(rosterMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'ko-KR'))
+}
+
 async function loadRosterTeams(schedule: LeagueScheduleItem): Promise<LeagueRosterTeam[]> {
+  if (isGoogleSheetsBackendEnabled()) {
+    return loadRosterTeamsInSheetsMode(schedule)
+  }
+
   if (schedule.rosterSourceType === 'room' && schedule.rosterSourceId) {
     const roomDoc = await adminDb.collection('rooms').doc(schedule.rosterSourceId).get()
     const roomTeams = await loadRosterTeamsFromRoomDoc(roomDoc, schedule.name)
@@ -567,6 +817,35 @@ export async function getLeagueScheduleCatalog(): Promise<LeagueScheduleCatalog>
     return getFixtureLeagueScheduleCatalog()
   }
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const [schedules, excludedArchiveIds, archives] = await Promise.all([
+        listLeagueSchedulesFromSheets(),
+        getHallOfFameArchiveIdSet(),
+        listMergedArchivesForScheduleSheets(),
+      ])
+
+      const leagueOptions = archives
+        .filter((archive) => !excludedArchiveIds.has(archive.id))
+        .map((archive) => ({
+          id: archive.id,
+          name:
+            normalizeLeagueName(archive.room_name) ||
+            normalizeLeagueName(archive.schedule_name) ||
+            '이름 없는 경매',
+          closedAt: archive.closed_at || null,
+        }))
+        .sort((a, b) => {
+          const left = a.closedAt ?? ''
+          const right = b.closedAt ?? ''
+          return right.localeCompare(left, 'ko-KR')
+        })
+
+      return {
+        leagueOptions,
+        schedules,
+      }
+    }
+
     const [scheduleSnapshot, excludedArchiveIds, archiveSnapshot] = await Promise.all([
       adminDb.collection('league_schedules').orderBy('starts_at', 'desc').limit(50).get(),
       getHallOfFameArchiveIdSet(),
@@ -635,10 +914,17 @@ export async function createLeagueSchedule(
   if (!name) return { error: '일정 이름을 입력해주세요.' }
 
   if (rosterSourceType === 'archive' && rosterSourceId) {
-    const archiveSnap = await adminDb.collection('auction_archives').doc(rosterSourceId).get()
-    const archiveData = archiveSnap.exists ? archiveSnap.data() ?? {} : {}
-    if (!archiveSnap.exists || !hasConfirmedTeamAssignment(archiveData)) {
-      return { error: '일정 생성 전 최종 팀 배정을 확정해주세요.' }
+    if (isGoogleSheetsBackendEnabled()) {
+      const archiveData = await findArchiveDataForScheduleSheets(rosterSourceId)
+      if (!archiveData || !hasConfirmedTeamAssignment(archiveData)) {
+        return { error: '일정 생성 전 최종 팀 배정을 확정해주세요.' }
+      }
+    } else {
+      const archiveSnap = await adminDb.collection('auction_archives').doc(rosterSourceId).get()
+      const archiveData = archiveSnap.exists ? archiveSnap.data() ?? {} : {}
+      if (!archiveSnap.exists || !hasConfirmedTeamAssignment(archiveData)) {
+        return { error: '일정 생성 전 최종 팀 배정을 확정해주세요.' }
+      }
     }
   }
 
@@ -661,6 +947,26 @@ export async function createLeagueSchedule(
   }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const schedule = await createLeagueScheduleInSheets({
+        name,
+        linked_auction_id: linkedAuctionId,
+        linked_league_name: linkedLeagueName,
+        roster_source_type: rosterSourceType,
+        roster_source_id: rosterSourceId,
+        starts_at: startDate.toISOString(),
+        ends_at: endDate ? endDate.toISOString() : null,
+        notes,
+        deeplol_tournament_name: deeplolTournamentName,
+        deeplol_member_puu_ids: deeplolMemberPuuIds,
+        deeplol_platform_id: deeplolPlatformId,
+        deeplol_page_size: deeplolPageSize,
+        deeplol_max_attempts: deeplolMaxAttempts,
+        deeplol_lock_lease_seconds: deeplolLockLeaseSeconds,
+      })
+      return { schedule }
+    }
+
     const docRef = await adminDb.collection('league_schedules').add({
       name,
       linked_auction_id: linkedAuctionId,
@@ -786,38 +1092,63 @@ export async function saveDeeplolParticipants(
       }
     })
 
-    const batch = adminDb.batch()
-    const scheduleRef = adminDb.collection('league_schedules').doc(normalizedScheduleId)
-    const participantsRef = scheduleRef.collection('deeplol_participants')
-    const existingParticipantSnapshot = await participantsRef.get()
-    const existingPuuIds = existingParticipantSnapshot.docs
-      .map((doc) => {
-        const data = doc.data() as Record<string, unknown>
-        return normalizeText(data.puu_id)
+    if (isGoogleSheetsBackendEnabled()) {
+      const existingParticipants = await listDeeplolParticipantsFromSheets(normalizedScheduleId)
+      const existingPuuIds = existingParticipants.map((item) => item.puuId).filter(Boolean)
+      const mergedPuuIds = Array.from(
+        new Set([
+          ...(schedule.deeplolMemberPuuIds ?? []),
+          ...existingPuuIds,
+          ...normalizedMembers.map((member) => member.puuId),
+        ]),
+      )
+      await saveDeeplolParticipantsInSheets({
+        scheduleId: normalizedScheduleId,
+        participants: normalizedMembers.map((member) => ({
+          puu_id: member.puuId,
+          riot_name: member.riotName,
+          riot_tag: member.riotTag,
+          team_id: member.teamId,
+          team_name: member.teamName,
+          position: member.position,
+          status: 'ACTIVE',
+        })),
+        mergedPuuIds,
       })
-      .filter(Boolean)
-    const mergedPuuIds = Array.from(new Set([
-      ...(schedule.deeplolMemberPuuIds ?? []),
-      ...existingPuuIds,
-      ...normalizedMembers.map((member) => member.puuId),
-    ]))
-    normalizedMembers.forEach((member) => {
-      batch.set(participantsRef.doc(encodeURIComponent(member.puuId)), {
-        puu_id: member.puuId,
-        riot_name: member.riotName,
-        riot_tag: member.riotTag,
-        team_id: member.teamId,
-        team_name: member.teamName,
-        position: member.position,
-        status: 'ACTIVE',
+    } else {
+      const batch = adminDb.batch()
+      const scheduleRef = adminDb.collection('league_schedules').doc(normalizedScheduleId)
+      const participantsRef = scheduleRef.collection('deeplol_participants')
+      const existingParticipantSnapshot = await participantsRef.get()
+      const existingPuuIds = existingParticipantSnapshot.docs
+        .map((doc) => {
+          const data = doc.data() as Record<string, unknown>
+          return normalizeText(data.puu_id)
+        })
+        .filter(Boolean)
+      const mergedPuuIds = Array.from(new Set([
+        ...(schedule.deeplolMemberPuuIds ?? []),
+        ...existingPuuIds,
+        ...normalizedMembers.map((member) => member.puuId),
+      ]))
+      normalizedMembers.forEach((member) => {
+        batch.set(participantsRef.doc(encodeURIComponent(member.puuId)), {
+          puu_id: member.puuId,
+          riot_name: member.riotName,
+          riot_tag: member.riotTag,
+          team_id: member.teamId,
+          team_name: member.teamName,
+          position: member.position,
+          status: 'ACTIVE',
+          updated_at: FieldValue.serverTimestamp(),
+        }, { merge: true })
+      })
+      batch.set(scheduleRef, {
+        deeplol_member_puu_ids: mergedPuuIds,
         updated_at: FieldValue.serverTimestamp(),
       }, { merge: true })
-    })
-    batch.set(scheduleRef, {
-      deeplol_member_puu_ids: mergedPuuIds,
-      updated_at: FieldValue.serverTimestamp(),
-    }, { merge: true })
-    await batch.commit()
+      await batch.commit()
+    }
     console.info('[deeplol-roster-save]', JSON.stringify({
       scheduleId: normalizedScheduleId,
       savedCount: normalizedMembers.length,
@@ -858,6 +1189,16 @@ export async function updateLeagueScheduleDeeplolTournamentName(
   if (!normalizedTournamentName) return { error: 'Deeplol 토너먼트명을 입력해주세요.' }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const existing = await getLeagueScheduleFromSheets(normalizedScheduleId)
+      if (!existing) return { error: '일정을 찾을 수 없습니다.' }
+      const schedule = await updateLeagueScheduleTournamentNameInSheets(
+        normalizedScheduleId,
+        normalizedTournamentName,
+      )
+      return { schedule }
+    }
+
     const scheduleRef = adminDb.collection('league_schedules').doc(normalizedScheduleId)
     const scheduleSnap = await scheduleRef.get()
     if (!scheduleSnap.exists) return { error: '일정을 찾을 수 없습니다.' }
@@ -893,6 +1234,37 @@ export async function getLeagueScheduleTimeline(
       }
     }
 
+    if (isGoogleSheetsBackendEnabled()) {
+      const [sheetDays, rosterTeams, deeplolParticipants] = await Promise.all([
+        getLeagueScheduleMatchDaysFromSheets(scheduleId),
+        loadRosterTeams(schedule),
+        listDeeplolParticipantsFromSheets(scheduleId),
+      ])
+
+      const days: LeagueScheduleDay[] = sheetDays.map((day) => {
+        const matches = sortLeagueMatches(day.matches.map((match) => matchToClient(match)))
+        return {
+          id: day.date_key,
+          dateKey: day.date_key,
+          dateLabel: formatDateLabel(day.date_key),
+          matches,
+          memos: day.memos,
+        }
+      })
+
+      const availableTeamNames = rosterTeams.map((team) => team.name)
+      logDeeplolRosterMapping(scheduleId, rosterTeams, deeplolParticipants)
+
+      return {
+        schedule,
+        days,
+        rosterTeams,
+        deeplolParticipants,
+        availableTeamNames,
+        nextMatches: buildNextMatches(days),
+      }
+    }
+
     const scheduleRef = adminDb.collection('league_schedules').doc(scheduleId)
     const [daysSnapshot, rosterTeams, participantsSnapshot] = await Promise.all([
       scheduleRef.collection('match_days').orderBy('date_key', 'asc').get(),
@@ -923,12 +1295,19 @@ export async function getLeagueScheduleTimeline(
       const matches = sortLeagueMatches(
         rawMatches.map((match) => matchToClient(match as Record<string, unknown>))
       )
+      const memos = Array.isArray(data.memos)
+        ? data.memos
+            .filter((memo): memo is string => typeof memo === 'string')
+            .map((memo) => memo.trim())
+            .filter(Boolean)
+        : []
       const dateKey = normalizeText(data.date_key)
       return {
         id: doc.id,
         dateKey,
         dateLabel: formatDateLabel(dateKey),
         matches,
+        ...(memos.length > 0 ? { memos } : {}),
       }
     })
 
@@ -954,6 +1333,156 @@ export async function getLeagueScheduleTimeline(
       nextMatches: [],
     }
   }
+}
+
+interface SanitizedDayMatchInput {
+  id: string
+  startsAt: string
+  homeTeamName: string
+  awayTeamName: string
+  stageLabel: string
+  format: {
+    winsToClinch: number
+    maxGames: number
+  }
+}
+
+function buildPersistedDayMatches(
+  sanitizedMatches: SanitizedDayMatchInput[],
+  existingMatches: Record<string, unknown>[],
+  nowValue: unknown,
+): Record<string, unknown>[] {
+  const existingMap = new Map(
+    existingMatches.map((match) => [normalizeText(match.id), match] as const),
+  )
+
+  return sanitizedMatches
+    .map((match) => {
+      const prev = existingMap.get(match.id)
+      const prevClient = prev ? matchToClient(prev) : null
+      const canPreserveResult =
+        prevClient &&
+        prevClient.homeTeamName === match.homeTeamName &&
+        prevClient.awayTeamName === match.awayTeamName &&
+        prevClient.format.winsToClinch === match.format.winsToClinch &&
+        prevClient.format.maxGames === match.format.maxGames &&
+        isCompletedLeagueMatch({
+          homeScore: prevClient.homeScore,
+          awayScore: prevClient.awayScore,
+          format: match.format,
+        })
+
+      const homeScore = canPreserveResult ? prevClient.homeScore : 0
+      const awayScore = canPreserveResult ? prevClient.awayScore : 0
+      const winner = deriveLeagueMatchWinner({
+        homeScore,
+        awayScore,
+        format: match.format,
+      })
+
+      return {
+        id: match.id,
+        starts_at: match.startsAt,
+        home_team_name: match.homeTeamName,
+        away_team_name: match.awayTeamName,
+        stage_label: match.stageLabel,
+        wins_to_clinch: match.format.winsToClinch,
+        max_games: match.format.maxGames,
+        set_logs: canPreserveResult
+          ? prevClient.setLogs.map((setLog) => ({
+              set_number: setLog.setNumber,
+              winner: setLog.winner,
+              note: setLog.note,
+            }))
+          : [],
+        home_score: homeScore,
+        away_score: awayScore,
+        winner,
+        is_completed: winner !== 'PENDING',
+        note: canPreserveResult ? prevClient.note : '',
+        created_at: prev?.created_at ?? nowValue,
+        updated_at: nowValue,
+      }
+    })
+    .sort((left, right) =>
+      String(left.starts_at).localeCompare(String(right.starts_at), 'ko-KR'),
+    )
+}
+
+function applyMatchResultUpdate(
+  rawMatches: Record<string, unknown>[],
+  args: {
+    matchId: string
+    homeScore: number
+    awayScore: number
+    setLogs?: Array<{ winner: 'HOME' | 'AWAY'; note?: string }>
+    note?: string
+  },
+  nowValue: unknown,
+): Record<string, unknown>[] {
+  const nextMatches = [...rawMatches]
+  const matchIndex = nextMatches.findIndex(
+    (match) => normalizeText(match.id) === args.matchId.trim(),
+  )
+
+  if (matchIndex < 0) {
+    throw new Error('해당 경기를 찾을 수 없습니다.')
+  }
+
+  const currentMatch = matchToClient(nextMatches[matchIndex])
+  const nextNote = normalizeText(args.note)
+  const setLogs = normalizeLeagueSetLogs(
+    args.setLogs?.map((setLog) => ({
+      winner: setLog.winner,
+      note: setLog.note,
+    })) ?? [],
+    currentMatch.format.maxGames,
+  )
+  const derivedScoreFromLogs = summarizeLeagueSetLogs(setLogs)
+  const hasSetLogs = setLogs.length > 0
+  const homeScore = hasSetLogs
+    ? derivedScoreFromLogs.homeScore
+    : normalizeLeagueSetScore(args.homeScore)
+  const awayScore = hasSetLogs
+    ? derivedScoreFromLogs.awayScore
+    : normalizeLeagueSetScore(args.awayScore)
+
+  if (homeScore > currentMatch.format.maxGames || awayScore > currentMatch.format.maxGames) {
+    throw new Error(
+      `세트 스코어는 최대 ${currentMatch.format.maxGames}세트를 넘길 수 없습니다.`,
+    )
+  }
+
+  const winner = deriveLeagueMatchWinner({
+    homeScore,
+    awayScore,
+    format: currentMatch.format,
+  })
+
+  if (winner === 'PENDING') {
+    throw new Error(
+      `${currentMatch.format.maxGames}판 ${currentMatch.format.winsToClinch}선승 규칙에 맞는 최종 세트 스코어를 입력해주세요.`,
+    )
+  }
+
+  nextMatches[matchIndex] = {
+    ...nextMatches[matchIndex],
+    wins_to_clinch: currentMatch.format.winsToClinch,
+    max_games: currentMatch.format.maxGames,
+    set_logs: setLogs.map((setLog) => ({
+      set_number: setLog.setNumber,
+      winner: setLog.winner,
+      note: setLog.note,
+    })),
+    home_score: homeScore,
+    away_score: awayScore,
+    winner,
+    is_completed: true,
+    note: nextNote,
+    updated_at: nowValue,
+  }
+
+  return nextMatches
 }
 
 export async function saveLeagueScheduleDay(
@@ -1001,6 +1530,24 @@ export async function saveLeagueScheduleDay(
     const { error: teamError } = validateScheduleMatchTeams(sanitizedMatches, rosterTeams)
     if (teamError) return { error: teamError }
 
+    if (isGoogleSheetsBackendEnabled()) {
+      const existingDays = await getLeagueScheduleMatchDaysFromSheets(scheduleId)
+      const existingDay = existingDays.find((day) => day.date_key === dateKey)
+      const nowIso = new Date().toISOString()
+      const nextMatches = buildPersistedDayMatches(
+        sanitizedMatches,
+        existingDay?.matches ?? [],
+        nowIso,
+      )
+      await saveLeagueScheduleDayInSheets({
+        scheduleId,
+        dateKey,
+        matches: nextMatches,
+        expectedRevision: existingDay?.revision,
+      })
+      return {}
+    }
+
     const now = Timestamp.now()
     const scheduleRef = adminDb.collection('league_schedules').doc(scheduleId)
     const dayRef = adminDb
@@ -1027,61 +1574,7 @@ export async function saveLeagueScheduleDay(
       const existingMatches = Array.isArray(existingSnap.data()?.matches)
         ? (existingSnap.data()?.matches as Record<string, unknown>[])
         : []
-      const existingMap = new Map(
-        existingMatches.map((match) => [normalizeText(match.id), match] as const)
-      )
-
-      const nextMatches = sanitizedMatches
-        .map((match) => {
-          const prev = existingMap.get(match.id)
-          const prevClient = prev ? matchToClient(prev) : null
-          const canPreserveResult =
-            prevClient &&
-            prevClient.homeTeamName === match.homeTeamName &&
-            prevClient.awayTeamName === match.awayTeamName &&
-            prevClient.format.winsToClinch === match.format.winsToClinch &&
-            prevClient.format.maxGames === match.format.maxGames &&
-            isCompletedLeagueMatch({
-              homeScore: prevClient.homeScore,
-              awayScore: prevClient.awayScore,
-              format: match.format,
-            })
-
-          const homeScore = canPreserveResult ? prevClient.homeScore : 0
-          const awayScore = canPreserveResult ? prevClient.awayScore : 0
-          const winner = deriveLeagueMatchWinner({
-            homeScore,
-            awayScore,
-            format: match.format,
-          })
-
-          return {
-            id: match.id,
-            starts_at: match.startsAt,
-            home_team_name: match.homeTeamName,
-            away_team_name: match.awayTeamName,
-            stage_label: match.stageLabel,
-            wins_to_clinch: match.format.winsToClinch,
-            max_games: match.format.maxGames,
-            set_logs: canPreserveResult
-              ? prevClient.setLogs.map((setLog) => ({
-                  set_number: setLog.setNumber,
-                  winner: setLog.winner,
-                  note: setLog.note,
-                }))
-              : [],
-            home_score: homeScore,
-            away_score: awayScore,
-            winner,
-            is_completed: winner !== 'PENDING',
-            note: canPreserveResult ? prevClient.note : '',
-            created_at: prev?.created_at ?? now,
-            updated_at: now,
-          }
-        })
-        .sort((left, right) =>
-          String(left.starts_at).localeCompare(String(right.starts_at), 'ko-KR')
-        )
+      const nextMatches = buildPersistedDayMatches(sanitizedMatches, existingMatches, now)
 
       transaction.set(
         dayRef,
@@ -1128,6 +1621,29 @@ export async function registerLeagueMatchResult(args: {
   if (!args.matchId.trim()) return { error: '경기를 선택해주세요.' }
 
   try {
+    if (isGoogleSheetsBackendEnabled()) {
+      const [schedule, days] = await Promise.all([
+        getLeagueScheduleFromSheets(args.scheduleId),
+        getLeagueScheduleMatchDaysFromSheets(args.scheduleId),
+      ])
+      if (!schedule) return { error: '일정을 찾을 수 없습니다.' }
+      const existingDay = days.find((day) => day.date_key === dateKey)
+      if (!existingDay) return { error: '해당 날짜의 경기를 찾을 수 없습니다.' }
+
+      const updatedMatches = applyMatchResultUpdate(
+        existingDay.matches,
+        args,
+        new Date().toISOString(),
+      )
+      await saveLeagueScheduleDayInSheets({
+        scheduleId: args.scheduleId,
+        dateKey,
+        matches: updatedMatches,
+        expectedRevision: existingDay.revision,
+      })
+      return {}
+    }
+
     const now = Timestamp.now()
     const scheduleRef = adminDb.collection('league_schedules').doc(args.scheduleId)
     const dayRef = adminDb
@@ -1152,69 +1668,10 @@ export async function registerLeagueMatchResult(args: {
       const rawMatches = Array.isArray(daySnap.data()?.matches)
         ? (daySnap.data()?.matches as Record<string, unknown>[])
         : []
-      const matchIndex = rawMatches.findIndex(
-        (match) => normalizeText(match.id) === args.matchId.trim()
-      )
-
-      if (matchIndex < 0) {
-        throw new Error('해당 경기를 찾을 수 없습니다.')
-      }
-
-      const currentMatch = matchToClient(rawMatches[matchIndex])
-      const nextNote = normalizeText(args.note)
-      const setLogs = normalizeLeagueSetLogs(
-        args.setLogs?.map((setLog) => ({
-          winner: setLog.winner,
-          note: setLog.note,
-        })) ?? [],
-        currentMatch.format.maxGames
-      )
-      const derivedScoreFromLogs = summarizeLeagueSetLogs(setLogs)
-      const hasSetLogs = setLogs.length > 0
-      const homeScore = hasSetLogs
-        ? derivedScoreFromLogs.homeScore
-        : normalizeLeagueSetScore(args.homeScore)
-      const awayScore = hasSetLogs
-        ? derivedScoreFromLogs.awayScore
-        : normalizeLeagueSetScore(args.awayScore)
-
-      if (homeScore > currentMatch.format.maxGames || awayScore > currentMatch.format.maxGames) {
-        throw new Error(
-          `세트 스코어는 최대 ${currentMatch.format.maxGames}세트를 넘길 수 없습니다.`
-        )
-      }
-
-      const winner = deriveLeagueMatchWinner({
-        homeScore,
-        awayScore,
-        format: currentMatch.format,
-      })
-
-      if (winner === 'PENDING') {
-        throw new Error(
-          `${currentMatch.format.maxGames}판 ${currentMatch.format.winsToClinch}선승 규칙에 맞는 최종 세트 스코어를 입력해주세요.`
-        )
-      }
-
-      rawMatches[matchIndex] = {
-        ...rawMatches[matchIndex],
-        wins_to_clinch: currentMatch.format.winsToClinch,
-        max_games: currentMatch.format.maxGames,
-        set_logs: setLogs.map((setLog) => ({
-          set_number: setLog.setNumber,
-          winner: setLog.winner,
-          note: setLog.note,
-        })),
-        home_score: homeScore,
-        away_score: awayScore,
-        winner,
-        is_completed: true,
-        note: nextNote,
-        updated_at: now,
-      }
+      const updatedMatches = applyMatchResultUpdate(rawMatches, args, now)
 
       transaction.update(dayRef, {
-        matches: rawMatches,
+        matches: updatedMatches,
         revision: (typeof daySnap.data()?.revision === 'number' ? daySnap.data()?.revision : 0) + 1,
         updated_at: FieldValue.serverTimestamp(),
       })
@@ -1243,6 +1700,11 @@ export async function deleteLeagueSchedule(
 
   try {
     const normalizedScheduleId = scheduleId.trim()
+    if (isGoogleSheetsBackendEnabled()) {
+      await deleteLeagueScheduleInSheets(normalizedScheduleId)
+      return {}
+    }
+
     const scheduleRef = adminDb.collection('league_schedules').doc(normalizedScheduleId)
     await adminDb.recursiveDelete(scheduleRef)
     await adminDb.collection('hall_of_fame').doc(`schedule:${normalizedScheduleId}`).delete()
@@ -1273,7 +1735,6 @@ export async function completeLeagueSchedule(args: {
   if (!championTeamName) return { error: '최종 우승팀을 선택해주세요.' }
 
   try {
-    const scheduleRef = adminDb.collection('league_schedules').doc(scheduleId)
     const schedule = await getScheduleById(scheduleId)
     if (!schedule) return { error: '일정을 찾을 수 없습니다.' }
     if (schedule.status === 'COMPLETED') {
@@ -1288,6 +1749,30 @@ export async function completeLeagueSchedule(args: {
 
     const wonAt = new Date().toISOString()
     const hallOfFameArchiveId = `schedule:${scheduleId}`
+
+    if (isGoogleSheetsBackendEnabled()) {
+      await completeLeagueScheduleInSheets({
+        scheduleId,
+        championTeamName: championTeam.name,
+        hallOfFameEntry: {
+          id: hallOfFameArchiveId,
+          archive_id: hallOfFameArchiveId,
+          room_id: `schedule:${scheduleId}`,
+          season_name: schedule.name,
+          season_label: null,
+          winning_team_name: championTeam.name,
+          winning_team_leader: championTeam.leaderName,
+          winning_team_players: championTeam.players.map((player) => ({
+            name: player.name,
+            sold_price: player.soldPrice,
+          })),
+          won_at: wonAt,
+        },
+      })
+      return {}
+    }
+
+    const scheduleRef = adminDb.collection('league_schedules').doc(scheduleId)
     const hallOfFameDocRef = adminDb.collection('hall_of_fame').doc(hallOfFameArchiveId)
 
     await adminDb.runTransaction(async (transaction) => {
@@ -1327,5 +1812,322 @@ export async function completeLeagueSchedule(args: {
   } catch (err) {
     const message = err instanceof Error ? err.message : '알 수 없는 오류'
     return { error: message }
+  }
+}
+
+function extractTeamNumberMappingFromAssignment(
+  teamAssignment: unknown,
+  rosterTeams: LeagueRosterTeam[],
+  resultSnapshot?: unknown,
+): Map<number, string> {
+  const result = new Map<number, string>()
+  if (typeof teamAssignment !== 'object' || teamAssignment === null) return result
+
+  const rawAssignments = (teamAssignment as Record<string, unknown>).assignments
+  if (!Array.isArray(rawAssignments)) return result
+
+  const rosterById = new Map(rosterTeams.map((team) => [team.id, team.name]))
+  const snapshotById = new Map<string, string>()
+  if (Array.isArray(resultSnapshot)) {
+    for (const item of resultSnapshot) {
+      if (typeof item !== 'object' || item === null) continue
+      const record = item as Record<string, unknown>
+      const id = normalizeText(record.id)
+      const name = normalizeText(record.name)
+      if (id && name) snapshotById.set(id, name)
+    }
+  }
+
+  for (const item of rawAssignments) {
+    if (typeof item !== 'object' || item === null) continue
+    const record = item as Record<string, unknown>
+    const auctionTeamId = normalizeText(record.auction_team_id ?? record.auctionTeamId)
+    const assignedTeamId =
+      typeof record.assigned_team_id === 'number'
+        ? record.assigned_team_id
+        : typeof record.assignedTeamId === 'number'
+          ? record.assignedTeamId
+          : null
+    if (!auctionTeamId || assignedTeamId === null) continue
+    const resolvedName = rosterById.get(auctionTeamId) ?? snapshotById.get(auctionTeamId)
+    if (resolvedName) {
+      result.set(assignedTeamId, resolvedName)
+    }
+  }
+
+  return result
+}
+
+async function loadTeamNumberMapping(
+  schedule: LeagueScheduleItem,
+  rosterTeams: LeagueRosterTeam[],
+): Promise<Map<number, string>> {
+  const archiveId =
+    (schedule.rosterSourceType === 'archive' ? schedule.rosterSourceId : null) ??
+    schedule.linkedAuctionId
+
+  if (archiveId) {
+    if (isGoogleSheetsBackendEnabled()) {
+      const archiveData = await findArchiveDataForScheduleSheets(archiveId)
+      if (archiveData) {
+        const mapped = extractTeamNumberMappingFromAssignment(
+          archiveData.team_assignment,
+          rosterTeams,
+          archiveData.result_snapshot,
+        )
+        if (mapped.size > 0) return mapped
+      }
+    } else {
+      const archiveSnap = await adminDb.collection('auction_archives').doc(archiveId).get()
+      if (archiveSnap.exists) {
+        const data = archiveSnap.data() ?? {}
+        const mapped = extractTeamNumberMappingFromAssignment(
+          data.team_assignment,
+          rosterTeams,
+          data.result_snapshot,
+        )
+        if (mapped.size > 0) return mapped
+      }
+    }
+  }
+
+  if (
+    schedule.rosterSourceType === 'room' &&
+    schedule.rosterSourceId &&
+    (!isGoogleSheetsBackendEnabled() || hasFirebaseAdminEnvConfig())
+  ) {
+    try {
+      const roomSnap = await adminDb.collection('rooms').doc(schedule.rosterSourceId).get()
+      if (roomSnap.exists) {
+        const data = roomSnap.data() ?? {}
+        const mapped = extractTeamNumberMappingFromAssignment(data.team_assignment, rosterTeams)
+        if (mapped.size > 0) return mapped
+      }
+    } catch (error) {
+      console.warn('[schedules] room team assignment lookup skipped', {
+        roomId: schedule.rosterSourceId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return new Map<number, string>()
+}
+
+export async function listAvailableCalendarSheets(
+  adminCode?: string,
+): Promise<{ error?: string; sheets?: string[] }> {
+  if (isE2EScheduleFixtureEnabled()) {
+    return { sheets: [] }
+  }
+  const { error: adminError } = requireScheduleAdmin(
+    adminCode,
+    '시트 탭 목록을 조회하려면 관리자 코드가 필요합니다.',
+  )
+  if (adminError) return { error: adminError }
+
+  if (!getGoogleSheetsBackendConfig().appsScriptUrl) {
+    return { error: 'GOOGLE_SHEETS_APPS_SCRIPT_URL 환경 변수가 설정되지 않았습니다.' }
+  }
+
+  try {
+    const sheets = await listCalendarSheetsFromSheets()
+    return { sheets }
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : '구글 시트 탭 목록을 불러오지 못했습니다.',
+    }
+  }
+}
+
+export async function importCalendarSheetToSchedule(args: {
+  scheduleId: string
+  sheetName: string
+  defaultStartTime?: string
+  year?: number
+  adminCode?: string
+}): Promise<ImportCalendarSheetResult> {
+  if (isE2EScheduleFixtureEnabled()) {
+    return { error: 'E2E 일정에서는 구글 시트 달력 불러오기를 지원하지 않습니다.' }
+  }
+
+  const { error: adminError } = requireScheduleAdmin(
+    args.adminCode,
+    '달력 시트를 불러오려면 관리자 코드가 필요합니다.',
+  )
+  if (adminError) return { error: adminError }
+
+  const scheduleId = args.scheduleId.trim()
+  const sheetName = args.sheetName.trim()
+  if (!scheduleId) return { error: '일정을 선택해주세요.' }
+  if (!sheetName) return { error: '불러올 구글 시트 탭 이름을 입력해주세요.' }
+  if (!getGoogleSheetsBackendConfig().appsScriptUrl) {
+    return { error: 'GOOGLE_SHEETS_APPS_SCRIPT_URL 환경 변수가 설정되지 않았습니다.' }
+  }
+
+  try {
+    const schedule = await getScheduleById(scheduleId)
+    if (!schedule) return { error: '일정을 찾을 수 없습니다.' }
+
+    const rosterTeams = await loadRosterTeams(schedule)
+    const teamNumberToName = await loadTeamNumberMapping(schedule, rosterTeams)
+    const rosterTeamNames = rosterTeams.map((team) => team.name)
+
+    const grid = await readCalendarGridFromSheets(sheetName)
+    const scheduleStartDate = new Date(schedule.startsAt)
+    const fallbackYear = !Number.isNaN(scheduleStartDate.getTime())
+      ? scheduleStartDate.getFullYear()
+      : undefined
+    const fallbackMonth = !Number.isNaN(scheduleStartDate.getTime())
+      ? scheduleStartDate.getMonth() + 1
+      : undefined
+
+    const parsed = parseCalendarGrid({
+      rows: grid.rows,
+      mergedRanges: grid.mergedRanges,
+      year: args.year ?? fallbackYear,
+      fallbackMonth,
+      defaultStartTime: args.defaultStartTime,
+      teamNumberToName,
+      rosterTeamNames,
+    })
+
+    if (parsed.headerRowIndex < 0) {
+      return {
+        error:
+          parsed.warnings[0] ||
+          '달력에서 요일 헤더(일 · 월 · 화 · 수 · 목 · 금 · 토)를 찾지 못했습니다.',
+      }
+    }
+
+    const warnings = [...parsed.warnings]
+    const inRangeDays = parsed.days.filter((day) => {
+      if (isDateKeyInScheduleRange(day.dateKey, schedule)) return true
+      warnings.push(`${day.dateKey}는 현재 일정 기간 밖이어서 제외되었습니다.`)
+      return false
+    })
+
+    if (inRangeDays.length === 0) {
+      return {
+        error: '현재 일정 기간 안에서 가져올 매치업이나 메모를 찾지 못했습니다.',
+        skippedWarnings: warnings,
+      }
+    }
+
+    const existingMatchesByDate = new Map<string, Record<string, unknown>[]>()
+    if (isGoogleSheetsBackendEnabled()) {
+      const existingDays = await getLeagueScheduleMatchDaysFromSheets(scheduleId)
+      existingDays.forEach((day) => {
+        existingMatchesByDate.set(day.date_key, day.matches)
+      })
+    } else {
+      const existingSnapshot = await adminDb
+        .collection('league_schedules')
+        .doc(scheduleId)
+        .collection('match_days')
+        .get()
+      existingSnapshot.docs.forEach((doc) => {
+        const data = doc.data()
+        const dateKey = normalizeText(data.date_key) || doc.id
+        const rawMatches = Array.isArray(data.matches)
+          ? (data.matches as Record<string, unknown>[])
+          : []
+        existingMatchesByDate.set(dateKey, rawMatches)
+      })
+    }
+
+    const nowValue = isGoogleSheetsBackendEnabled() ? new Date().toISOString() : Timestamp.now()
+    const batchDays: Array<{
+      dateKey: string
+      matches: Record<string, unknown>[]
+      memos: string[]
+    }> = []
+
+    let importedMatchesCount = 0
+    let importedMemosCount = 0
+
+    for (const day of inRangeDays) {
+      const existingRawMatches = existingMatchesByDate.get(day.dateKey) ?? []
+      const existingIdByPair = new Map<string, string>()
+      for (const existing of existingRawMatches) {
+        const pairKey = `${normalizeText(existing.home_team_name)}::${normalizeText(existing.away_team_name)}`
+        const existingId = normalizeText(existing.id)
+        if (existingId && !existingIdByPair.has(pairKey)) {
+          existingIdByPair.set(pairKey, existingId)
+        }
+      }
+
+      const validDayMatches = day.matches.filter((match) => match.homeTeamName !== match.awayTeamName)
+      const teamCheck = validateScheduleMatchTeams(validDayMatches, rosterTeams)
+      let sanitizedMatches: SanitizedDayMatchInput[] = []
+      if (validDayMatches.length > 0 && teamCheck.error) {
+        warnings.push(`${day.dateKey}: ${teamCheck.error}`)
+      } else {
+        sanitizedMatches = validDayMatches.map((match) => {
+          const pairKey = `${match.homeTeamName}::${match.awayTeamName}`
+          return {
+            id: existingIdByPair.get(pairKey) ?? crypto.randomUUID(),
+            startsAt: normalizeLeagueMatchStartTime(match.startsAt) || '21:30',
+            homeTeamName: match.homeTeamName,
+            awayTeamName: match.awayTeamName,
+            stageLabel: normalizeLeagueStageLabel(match.stageLabel),
+            format: normalizeLeagueMatchFormat({}),
+          }
+        })
+      }
+
+      const persistedMatches =
+        sanitizedMatches.length > 0
+          ? buildPersistedDayMatches(sanitizedMatches, existingRawMatches, nowValue)
+          : existingRawMatches
+
+      importedMatchesCount += sanitizedMatches.length
+      importedMemosCount += day.memos.length
+      batchDays.push({
+        dateKey: day.dateKey,
+        matches: persistedMatches,
+        memos: day.memos,
+      })
+    }
+
+    if (isGoogleSheetsBackendEnabled()) {
+      await saveLeagueScheduleDaysBatchInSheets({
+        scheduleId,
+        days: batchDays,
+      })
+    } else {
+      const batch = adminDb.batch()
+      const daysCollection = adminDb
+        .collection('league_schedules')
+        .doc(scheduleId)
+        .collection('match_days')
+      for (const day of batchDays) {
+        batch.set(
+          daysCollection.doc(day.dateKey),
+          {
+            date_key: day.dateKey,
+            matches: day.matches,
+            memos: day.memos,
+            revision: FieldValue.increment(1),
+            updated_at: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        )
+      }
+      await batch.commit()
+    }
+
+    return {
+      sheetName: grid.sheetName,
+      importedDaysCount: batchDays.length,
+      importedMatchesCount,
+      importedMemosCount,
+      skippedWarnings: warnings.slice(0, 12),
+    }
+  } catch (err) {
+    return {
+      error:
+        err instanceof Error ? err.message : '구글 시트 달력을 불러오는 중 오류가 발생했습니다.',
+    }
   }
 }
