@@ -189,8 +189,12 @@ leader click bid
 - Server Action fallback 경로에서는 서버가 동기적으로 발행한 RTDB envelope가 빠른 fanout 기준이 된다.
 - RTDB를 놓친 화면은 `rooms/{roomId}.last_auction_event`와 room canonical fields로 빠르게 회복해야 한다.
 - Firestore snapshot은 나중에 와도 같은 결과로 수렴해야 한다.
-- direct bid의 room snapshot fallback은 `current_player_id`, `timer_ends_at`, `active_bid`, `auction_revision`이 모두 bid 상태를 표현할 때만 `liveBid`와 `timerEndsAt`을 투영한다.
-- event 없는 room snapshot은 같은 revision의 RTDB 낙찰/유찰 이벤트를 막지 않도록 `auctionEventRevision`을 올리지 않는다.
+- direct bid의 room snapshot fallback은 `last_auction_event`가 이전 revision에 머물러 있거나 없더라도 `current_player_id`, `timer_ends_at`, `active_bid`, `auction_revision`이 모두 최신 bid 상태를 표현하면 `liveBid`와 `timerEndsAt`을 즉시 투영한다.
+- `broadcastBidEvent`의 `last_auction_event` 저장은 Firestore transaction으로 `auction_revision === revision` 및 `last_auction_event.revision < revision`을 확인해 역행 덮어쓰기를 방지한다.
+- event 없는 room snapshot이나 direct-bid 투영은 같은 revision의 RTDB 이벤트를 막지 않도록 `auctionEventRevision`을 올리지 않는다.
+- `serverTimeOffset` 갱신은 기존 Firestore/RTDB 구독을 재연결하지 않고 만료 복구 타이머만 재계산한다.
+- 네트워크 재연결(`.info/connected` `false -> true`, `online`), 탭 복귀(`visibilitychange`), 리스너 오류 발생 시에는 정본 room 문서를 즉시 재조회하고 RTDB presence 및 `onDisconnect`를 재등록한다.
+- 입찰 응답 반영과 실패 롤백은 요청 도중 도착한 더 최신 타 팀 revision을 절대 덮어쓰지 않는다.
 
 ## Socket.IO Public Bid Flow
 

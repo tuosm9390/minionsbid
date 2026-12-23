@@ -173,6 +173,7 @@ export function useBiddingControl({
     const finalAmount = normalizedAmount === '' ? minBid : normalizedAmount
     const previousTimerEndsAt = timerEndsAt
     const previousLiveBid = activeLiveBid
+    const startingRevision = useAuctionStore.getState().auctionEventRevision
     const localNow = Date.now()
     const estimatedServerNow = localNow + serverTimeOffset
 
@@ -223,6 +224,20 @@ export function useBiddingControl({
       created_at: new Date().toISOString(),
     }
 
+    const rollbackOptimisticBid = () => {
+      const latestState = useAuctionStore.getState()
+      // 요청 도중 다른 팀의 더 최신 이벤트가 이미 도착했다면 낙관 롤백으로 덮어쓰지 않음
+      if (latestState.auctionEventRevision !== startingRevision) {
+        return
+      }
+      if (latestState.liveBid === optimisticLiveBid) {
+        setLiveBid(previousLiveBid ?? null)
+      }
+      if (shouldOptimisticallyResetTimer) {
+        setRealtimeData({ timerEndsAt: previousTimerEndsAt })
+      }
+    }
+
     setBidError(null)
     setIsBidding(true)
     setLiveBid(optimisticLiveBid)
@@ -244,17 +259,22 @@ export function useBiddingControl({
         const directTimerChanged =
           !!directResult.timerEndsAt &&
           directResult.timerEndsAt !== previousTimerEndsAt
+        const latestRevision = useAuctionStore.getState().auctionEventRevision
+        const isSupersededByNewerEvent =
+          directResult.revision != null && latestRevision > directResult.revision
 
-        setLiveBid(optimisticLiveBid)
-        setBidAmount(finalAmount + BID_INCREMENT)
-        if (directResult.revision) {
-          setAuctionEventRevision(directResult.revision)
-        }
-        if (directTimerChanged) {
-          // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
-          setRealtimeData({
-            timerEndsAt: directResult.timerEndsAt,
-          })
+        if (!isSupersededByNewerEvent) {
+          setLiveBid(optimisticLiveBid)
+          setBidAmount(finalAmount + BID_INCREMENT)
+          if (directResult.revision) {
+            setAuctionEventRevision(directResult.revision)
+          }
+          if (directTimerChanged) {
+            // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
+            setRealtimeData({
+              timerEndsAt: directResult.timerEndsAt,
+            })
+          }
         }
         if (directResult.eventId) {
           recordAuctionLatencyMarker({
@@ -313,28 +333,29 @@ export function useBiddingControl({
       })
       const res = await placeBid(roomId, currentPlayer.id, teamId, finalAmount, leaderToken)
       if (res.error) {
-        setLiveBid(previousLiveBid ?? null)
-        if (shouldOptimisticallyResetTimer) {
-          setRealtimeData({ timerEndsAt: previousTimerEndsAt })
-        }
+        rollbackOptimisticBid()
         setBidError(res.error)
       } else {
         const serverTimerChanged =
           !!res.timerEndsAt &&
           res.timerEndsAt !== previousTimerEndsAt
+        const latestRevision = useAuctionStore.getState().auctionEventRevision
+        const isSupersededByNewerEvent =
+          res.revision != null && latestRevision > res.revision
 
-        setLiveBid(optimisticLiveBid)
-        setBidAmount(finalAmount + BID_INCREMENT)
-        if (res.revision) {
-          setAuctionEventRevision(res.revision)
+        if (!isSupersededByNewerEvent) {
+          setLiveBid(optimisticLiveBid)
+          setBidAmount(finalAmount + BID_INCREMENT)
+          if (res.revision) {
+            setAuctionEventRevision(res.revision)
+          }
+          if (serverTimerChanged) {
+            // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
+            setRealtimeData({
+              timerEndsAt: res.timerEndsAt,
+            })
+          }
         }
-        if (serverTimerChanged) {
-          // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
-          setRealtimeData({
-            timerEndsAt: res.timerEndsAt,
-          })
-        }
-        // timerEndsAt은 RTDB/Firestore 폴백이 브라우저 클럭 기준으로 갱신 — 여기서 덮어쓰지 않음
         if (LATENCY_DEBUG) {
           console.info('[latency][client] placeBid success', {
             roomId,
@@ -345,11 +366,12 @@ export function useBiddingControl({
         }
       }
     } catch (error) {
-      setLiveBid(previousLiveBid ?? null)
-      if (shouldOptimisticallyResetTimer) {
-        setRealtimeData({ timerEndsAt: previousTimerEndsAt })
-      }
-      throw error
+      rollbackOptimisticBid()
+      setBidError(
+        error instanceof Error
+          ? error.message
+          : '입찰 요청 중 오류가 발생했습니다.',
+      )
     } finally {
       setIsBidding(false)
     }

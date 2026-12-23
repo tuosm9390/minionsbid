@@ -1,9 +1,11 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   collection,
   doc,
+  getDoc,
+  getDocFromServer,
   onSnapshot,
   query,
   orderBy,
@@ -199,11 +201,24 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
   const appendMessage = useAuctionStore(s => s.appendMessage)
   const setAuctionEventRevision = useAuctionStore(s => s.setAuctionEventRevision)
   const serverTimeOffset = useAuctionStore(s => s.serverTimeOffset)
+  const isLocalConnected = useAuctionStore(s => s.isLocalConnected)
+
+  const [resubscribeNonce, setResubscribeNonce] = useState(0)
 
   const currentPlayerIdRef = useRef<string | null>(null)
   const bidsUnsubRef = useRef<Unsubscribe | null>(null)
   const lastRecoveryKeyRef = useRef<string | null>(null)
   const expiryWakeUpTimeoutRef = useRef<number | null>(null)
+  const expiryTargetRef = useRef<{
+    timerEndsAt: string | null
+    currentPlayerId: string | null
+    revision: number
+  } | null>(null)
+  const rescheduleExpiryRef = useRef<(() => void) | null>(null)
+  const resyncCanonicalRef = useRef<(() => void) | null>(null)
+  const prevLocalConnectedRef = useRef(isLocalConnected)
+  const retryAttemptRef = useRef(0)
+  const retryTimeoutRef = useRef<number | null>(null)
   const latestMessageInitRef = useRef(true)
   const lastLiveMessageIdRef = useRef<string | null>(null)
   const auctionEventHistoryInitRef = useRef(true)
@@ -211,9 +226,43 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
   const historyReadyRef = useRef(false)
   const pendingAuctionEventRef = useRef<AuctionEventEnvelope | null>(null)
 
+  // serverTimeOffset이 갱신되어도 전체 구독을 재생성하지 않고 만료 복구 타이머만 재계산한다.
+  useEffect(() => {
+    rescheduleExpiryRef.current?.()
+  }, [serverTimeOffset])
+
+  // RTDB 연결이 끊겼다 복구되면 정본 room 문서를 즉시 재조회해 누락 이벤트를 치유한다.
+  useEffect(() => {
+    const wasConnected = prevLocalConnectedRef.current
+    prevLocalConnectedRef.current = isLocalConnected
+    if (!wasConnected && isLocalConnected) {
+      resyncCanonicalRef.current?.()
+    }
+  }, [isLocalConnected])
+
   useEffect(() => {
     if (!roomId) return
+    let cancelled = false
     auctionEventLiveRef.current = false
+
+    const clearRetryTimer = () => {
+      if (retryTimeoutRef.current !== null) {
+        window.clearTimeout(retryTimeoutRef.current)
+        retryTimeoutRef.current = null
+      }
+    }
+
+    const scheduleResubscribe = () => {
+      if (cancelled || retryTimeoutRef.current !== null) return
+      const delayMs = Math.min(10_000, 1_000 * 2 ** retryAttemptRef.current)
+      retryAttemptRef.current = Math.min(retryAttemptRef.current + 1, 4)
+      retryTimeoutRef.current = window.setTimeout(() => {
+        retryTimeoutRef.current = null
+        if (!cancelled) {
+          setResubscribeNonce((prev) => prev + 1)
+        }
+      }, delayMs)
+    }
 
     const clearExpiryWakeUp = () => {
       if (expiryWakeUpTimeoutRef.current !== null) {
@@ -231,12 +280,13 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         lastRecoveryKeyRef.current = null
         return
       }
+      const currentOffset = useAuctionStore.getState().serverTimeOffset
       const recovery = shouldRecoverExpiredAuction({
         effectiveRole,
         currentPlayerId,
         timerEndsAt,
         graceMs: RECOVERY_GRACE_MS,
-        now: getEstimatedServerNow(serverTimeOffset),
+        now: getEstimatedServerNow(currentOffset),
         recoveryKey: getAuctionRecoveryKey({
           currentPlayerId,
           timerEndsAt,
@@ -245,8 +295,19 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         lastRecoveryKey: lastRecoveryKeyRef.current,
       })
       if (recovery.shouldRecover && recovery.recoveryKey) {
-        lastRecoveryKeyRef.current = recovery.recoveryKey
-        void recoverExpiredAuction(roomId)
+        const key = recovery.recoveryKey
+        lastRecoveryKeyRef.current = key
+        void Promise.resolve(recoverExpiredAuction(roomId))
+          .then((result) => {
+            if (result?.error && lastRecoveryKeyRef.current === key) {
+              lastRecoveryKeyRef.current = null
+            }
+          })
+          .catch(() => {
+            if (lastRecoveryKeyRef.current === key) {
+              lastRecoveryKeyRef.current = null
+            }
+          })
       }
     }
 
@@ -256,14 +317,19 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       revision: number,
     ) => {
       clearExpiryWakeUp()
+      expiryTargetRef.current =
+        timerEndsAt && currentPlayerId
+          ? { timerEndsAt, currentPlayerId, revision }
+          : null
       if (!timerEndsAt || !currentPlayerId) {
         lastRecoveryKeyRef.current = null
         return
       }
 
+      const currentOffset = useAuctionStore.getState().serverTimeOffset
       const delay = getAuctionExpiryWakeUpDelay(
         timerEndsAt,
-        getEstimatedServerNow(serverTimeOffset),
+        getEstimatedServerNow(currentOffset),
         RECOVERY_GRACE_MS,
       )
       expiryWakeUpTimeoutRef.current = window.setTimeout(() => {
@@ -272,8 +338,14 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       }, delay)
     }
 
+    rescheduleExpiryRef.current = () => {
+      const target = expiryTargetRef.current
+      if (!target) return
+      scheduleExpiryWakeUp(target.timerEndsAt, target.currentPlayerId, target.revision)
+      triggerRecovery(target.timerEndsAt, target.currentPlayerId, target.revision)
+    }
+
     if (E2E_AUCTION_FIXTURE) {
-      let cancelled = false
       const fixtureFallbackMode =
         typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('fixtureFallbackMode') === '1'
@@ -406,8 +478,10 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
 
     const unsubs: Unsubscribe[] = []
 
-    // 1. Room 문서 구독
-    const roomUnsub = onSnapshot(doc(firestore, 'rooms', roomId), (snap) => {
+    const handleRoomSnapshot = (snap: { exists: () => boolean; data: () => unknown }) => {
+      if (cancelled) return
+      retryAttemptRef.current = 0
+
       if (!snap.exists()) {
         setRoomNotFound()
         return
@@ -425,10 +499,6 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       // >= 대신 > 사용: 같은 revision의 RTDB 이벤트가 먼저 적용되었을 때 Firestore snapshot이 덮어쓰는 것 방지
       const snapshotIsCurrentOrNewer = roomRevision > currentAuctionRevision
       const fallbackEvent = data.last_auction_event ?? null
-      const snapshotTimerSync = getTimerSyncState(
-        fallbackEvent?.serverCreatedAt,
-        serverTimeOffset,
-      )
 
       setRealtimeData({
         roomName: data.name ?? null,
@@ -462,55 +532,76 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
           tiedTeamIds: data.sealed_bid_tied_team_ids ?? [],
         },
         ...(snapshotIsCurrentOrNewer && {
-          // timerEndsAt은 RTDB 이벤트(applyLiveAuctionEvent)가 브라우저 클럭 기준으로 관리
           currentPlayerId: data.current_player_id ?? null,
         }),
-        ...(data.timer_ends_at ? snapshotTimerSync : {}),
+        ...((!data.timer_ends_at ||
+          (roomRevision >= currentAuctionRevision &&
+            useAuctionStore.getState().timerSyncStatus === 'STALE')) && {
+          timerSyncStatus: 'SYNCED' as const,
+          timerSyncLatencyMs: null,
+        }),
       })
       const currentPlayerId = data.current_player_id ?? null
 
-      // current_player_id 변경 시 bids 구독 갱신 — fallback event 적용보다 먼저 실행해야 setLiveBid(null)이 덮어쓰이지 않음
+      // current_player_id 변경 시 bids 구독 갱신 — fallback event 적용보다 먼저 실행하되,
+      // RTDB가 이미 같은 선수에 대한 최신 liveBid를 반영한 경우에는 덮어쓰지 않는다.
       const newPlayerId = currentPlayerId
       if (
         newPlayerId !== currentPlayerIdRef.current &&
         roomRevision >= useAuctionStore.getState().auctionEventRevision
       ) {
         currentPlayerIdRef.current = newPlayerId
-        setLiveBid(null)
+        const existingLiveBid = useAuctionStore.getState().liveBid
+        if (!newPlayerId || existingLiveBid?.player_id !== newPlayerId) {
+          setLiveBid(null)
+        }
         // LOTTERY_DRAWN 단계에서는 플레이어가 WAITING 상태를 유지해야 하므로 IN_AUCTION 투영 생략
         if (data.last_auction_event?.type !== 'LOTTERY_DRAWN') {
           projectCurrentPlayerIntoStore(newPlayerId)
         }
         bidsUnsubRef.current?.()
 
-        if (newPlayerId) {
+        const canReadRtdbBids =
+          effectiveRole === 'ORGANIZER' || effectiveRole === 'LEADER'
+        if (newPlayerId && canReadRtdbBids) {
           const bidsRef = ref(rtdb, `bids/${roomId}/${newPlayerId}`)
-          bidsUnsubRef.current = onValue(bidsRef, (bidsSnapshot) => {
-            const bidsData = bidsSnapshot.val() as Record<
-              string,
-              {
-                id: string
-                room_id: string
-                player_id: string
-                team_id: string
-                amount: number
-                created_at: string
-              }
-            > | null
-            const bids: Bid[] = bidsData
-              ? Object.values(bidsData).sort((a, b) => b.amount - a.amount)
-              : []
-            setRealtimeData({ bids })
-          })
+          bidsUnsubRef.current = onValue(
+            bidsRef,
+            (bidsSnapshot) => {
+              const bidsData = bidsSnapshot.val() as Record<
+                string,
+                {
+                  id: string
+                  room_id: string
+                  player_id: string
+                  team_id: string
+                  amount: number
+                  created_at: string
+                }
+              > | null
+              const bids: Bid[] = bidsData
+                ? Object.values(bidsData).sort((a, b) => b.amount - a.amount)
+                : []
+              setRealtimeData({ bids })
+            },
+            () => {
+              // bids 노드는 보조 기록이므로 권한/일시 오류 시 방 구독을 중단하지 않음
+            },
+          )
         } else {
           bidsUnsubRef.current = null
           setRealtimeData({ bids: [] })
         }
       }
 
-      if (fallbackEvent?.eventId && roomRevision > useAuctionStore.getState().auctionEventRevision) {
+      const revisionBeforeFallback = useAuctionStore.getState().auctionEventRevision
+      if (
+        fallbackEvent?.eventId &&
+        fallbackEvent.revision > revisionBeforeFallback &&
+        roomRevision > revisionBeforeFallback
+      ) {
         // Firestore 스냅샷이 RTDB보다 먼저 도착하는 레이스 컨디션 대응:
-        // timerDurationMs가 있으면 브라우저 클럭 기준 타이머로 변환하되 서버 정본보다 늦추지 않음
+        // timerDurationMs가 있으면 서버 정본 기준으로 보정하되 늦추지 않음
         const resolvedFallbackEvent: AuctionEventEnvelope =
           fallbackEvent.timerDurationMs != null
             ? {
@@ -530,30 +621,29 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
             timerEndsAt: next.timerEndsAt,
             currentPlayerId: next.currentPlayerId,
             sealedBid: next.sealedBid,
+            timerSyncStatus: 'SYNCED',
+            timerSyncLatencyMs: null,
           })
         }
-      } else if (
-        roomRevision > useAuctionStore.getState().auctionEventRevision &&
+      }
+
+      const revisionAfterFallback = useAuctionStore.getState().auctionEventRevision
+      if (
+        roomRevision > revisionAfterFallback &&
+        (!fallbackEvent || fallbackEvent.revision < roomRevision) &&
         isCommittedBidSnapshot(data)
       ) {
-        // Direct bid의 Firestore commit은 정본이다. RTDB/last_auction_event가 늦거나 실패해도
-        // bid-shaped snapshot만으로 peer 화면을 수렴시키되, 같은 revision 이벤트를 막지 않도록
-        // auctionEventRevision은 올리지 않는다.
+        // Direct bid의 Firestore commit은 정본이다. last_auction_event가 이전 revision에 머물러 있거나
+        // RTDB가 늦거나 실패해도 bid-shaped snapshot만으로 peer 화면을 즉시 수렴시키되,
+        // 같은 revision 이벤트를 막지 않도록 auctionEventRevision은 올리지 않는다.
         setLiveBid(data.active_bid ?? null)
         setRealtimeData({
           timerEndsAt: timestampToISO(data.timer_ends_at),
           currentPlayerId: data.current_player_id ?? null,
+          timerSyncStatus: 'SYNCED',
+          timerSyncLatencyMs: null,
         })
       }
-      // 테스트용 RTDB BID_PLACED 누적 타이머 확인을 위해 bid room snapshot의 revision 선반영을 막는다.
-      // if (
-      //   roomRevision > useAuctionStore.getState().auctionEventRevision &&
-      //   data.current_player_id &&
-      //   data.timer_ends_at &&
-      //   data.active_bid
-      // ) {
-      //   setAuctionEventRevision(roomRevision)
-      // }
 
       if (LATENCY_DEBUG && data.timer_ends_at) {
         console.info('[latency][client] room snapshot timer', {
@@ -568,7 +658,45 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         scheduleExpiryWakeUp(timerEndsAtIso, currentPlayerId, roomRevision)
         triggerRecovery(timerEndsAtIso, currentPlayerId, roomRevision)
       }
-    })
+    }
+
+    const resyncCanonicalRoomState = async () => {
+      if (cancelled) return
+      try {
+        const roomDocRef = doc(firestore, 'rooms', roomId)
+        const snap =
+          typeof getDocFromServer === 'function'
+            ? await getDocFromServer(roomDocRef).catch(() =>
+                typeof getDoc === 'function' ? getDoc(roomDocRef) : null,
+              )
+            : typeof getDoc === 'function'
+              ? await getDoc(roomDocRef)
+              : null
+        if (!cancelled && snap) {
+          handleRoomSnapshot(snap)
+        }
+      } catch {
+        // 오프라인/일시 오류는 다음 online 또는 snapshot 수신 시 자연 복구
+      } finally {
+        if (!cancelled) {
+          rescheduleExpiryRef.current?.()
+        }
+      }
+    }
+
+    resyncCanonicalRef.current = () => {
+      void resyncCanonicalRoomState()
+    }
+
+    // 1. Room 문서 구독
+    const roomUnsub = onSnapshot(
+      doc(firestore, 'rooms', roomId),
+      handleRoomSnapshot,
+      (error) => {
+        console.error('[auction][realtime] room snapshot error', error)
+        scheduleResubscribe()
+      },
+    )
     unsubs.push(roomUnsub)
 
     // 2. Teams 구독
@@ -592,6 +720,10 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
           }
         })
         setRealtimeData({ teams })
+      },
+      (error) => {
+        console.error('[auction][realtime] teams snapshot error', error)
+        scheduleResubscribe()
       },
     )
     unsubs.push(teamsUnsub)
@@ -652,6 +784,10 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
 
         setRealtimeData({ players, currentPlayerId: null })
       },
+      (error) => {
+        console.error('[auction][realtime] players snapshot error', error)
+        scheduleResubscribe()
+      },
     )
     unsubs.push(playersUnsub)
 
@@ -661,66 +797,72 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       orderBy('created_at'),
       limitToLast(200),
     )
-    const messagesUnsub = onSnapshot(messagesQuery, (snap) => {
-      const messages: Message[] = snap.docs.map((d) => {
-        const md = d.data() as FirestoreMessageData
-        return {
-          id: d.id,
-          event_id: md.event_id ?? d.id,
-          room_id: roomId,
-          sender_name: md.sender_name ?? '',
-          sender_role: (md.sender_role ?? 'SYSTEM') as Message['sender_role'],
-          content: md.content ?? '',
-          created_at: timestampToISO(md.created_at) ?? new Date().toISOString(),
-        }
-      })
-      setMessages(messages)
-    })
+    const messagesUnsub = onSnapshot(
+      messagesQuery,
+      (snap) => {
+        const messages: Message[] = snap.docs.map((d) => {
+          const md = d.data() as FirestoreMessageData
+          return {
+            id: d.id,
+            event_id: md.event_id ?? d.id,
+            room_id: roomId,
+            sender_name: md.sender_name ?? '',
+            sender_role: (md.sender_role ?? 'SYSTEM') as Message['sender_role'],
+            content: md.content ?? '',
+            created_at: timestampToISO(md.created_at) ?? new Date().toISOString(),
+          }
+        })
+        setMessages(messages)
+      },
+      (error) => {
+        console.error('[auction][realtime] messages snapshot error', error)
+        scheduleResubscribe()
+      },
+    )
     unsubs.push(messagesUnsub)
 
-    const applyAuctionEvent = (event: AuctionEventEnvelope) => {
+    const applyAuctionEvent = (
+      event: AuctionEventEnvelope,
+      options: { isLive?: boolean } = {},
+    ) => {
       const state = useAuctionStore.getState()
       const next = applyAuctionEventToState(state, event)
       if (!next.applied) {
         return
       }
 
-      // 타이머 스무딩 (Smoothing): 서버에서 받은 시간과 현재 클라이언트의 타이머 차이가 
-      // 임계값(예: 200ms) 이내라면 UI 튐을 방지하기 위해 갱신을 무시함
-      const currentTimerEndsAt = state.timerEndsAt
-      if (currentTimerEndsAt && next.timerEndsAt) {
-        const diff = Math.abs(new Date(currentTimerEndsAt).getTime() - new Date(next.timerEndsAt).getTime())
-        if (diff < 200) {
-          next.timerEndsAt = currentTimerEndsAt
-        }
-      }
       recordBidLatencyFromEvent(event, 'rtdb')
-      const timerSync = getTimerSyncState(event.serverCreatedAt, serverTimeOffset)
+      const currentOffset = useAuctionStore.getState().serverTimeOffset
+      const timerSync =
+        options.isLive && next.timerEndsAt
+          ? getTimerSyncState(event.serverCreatedAt, currentOffset)
+          : { timerSyncStatus: 'SYNCED' as const, timerSyncLatencyMs: null }
       setLiveBid(next.liveBid)
       setLotteryPlayer(next.lotteryPlayer)
       setAuctionEventRevision(next.revision)
-        setRealtimeData({
-          players: next.players,
-          teams: next.teams,
-          timerEndsAt: next.timerEndsAt,
-          currentPlayerId: next.currentPlayerId,
-          sealedBid: next.sealedBid,
-          ...(next.timerEndsAt
-            ? timerSync
-            : { timerSyncStatus: 'SYNCED' as const, timerSyncLatencyMs: null }),
-        })
+      setRealtimeData({
+        players: next.players,
+        teams: next.teams,
+        timerEndsAt: next.timerEndsAt,
+        currentPlayerId: next.currentPlayerId,
+        sealedBid: next.sealedBid,
+        ...timerSync,
+      })
       scheduleExpiryWakeUp(next.timerEndsAt, next.currentPlayerId, next.revision)
       triggerRecovery(next.timerEndsAt, next.currentPlayerId, next.revision)
     }
 
-    const applyAuctionEventHistory = (events: AuctionEventEnvelope[]) => {
+    const applyAuctionEventHistory = (
+      events: AuctionEventEnvelope[],
+      options: { isLive?: boolean } = {},
+    ) => {
       const nextEvents = [...events]
         .filter((event) => !!event?.eventId)
         .sort((a, b) => a.revision - b.revision)
 
       for (const event of nextEvents) {
         if (event.revision > useAuctionStore.getState().auctionEventRevision) {
-          applyAuctionEvent(event)
+          applyAuctionEvent(event, options)
         }
       }
     }
@@ -735,105 +877,155 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
               timerEndsAt: resolveTimerEndsAtFromDuration(event),
             }
           : event
-      applyAuctionEvent(resolved)
+      applyAuctionEvent(resolved, { isLive: true })
     }
 
     const auctionEventRef = ref(rtdb, `signals/${roomId}/auctionEvent`)
-    const auctionEventUnsub = onValue(auctionEventRef, (snapshot) => {
-      if (shouldSkipRealtimeAuctionEvent()) {
-        return
-      }
-      const data = snapshot.val() as AuctionEventEnvelope | null
-      if (!data?.eventId) {
-        return
-      }
-      if (!historyReadyRef.current) {
-        // 히스토리 재전송이 완료되기 전 — 펜딩 큐에 보관
-        pendingAuctionEventRef.current = data
-        return
-      }
-      if (!auctionEventLiveRef.current) {
-        // 최초 구독 시 수신되는 초기값은 절대 타임스탬프 사용 (과거 이벤트일 수 있음)
-        auctionEventLiveRef.current = true
-        applyAuctionEvent(data)
-      } else {
-        applyLiveAuctionEvent(data)
-      }
-    })
+    const auctionEventUnsub = onValue(
+      auctionEventRef,
+      (snapshot) => {
+        if (shouldSkipRealtimeAuctionEvent()) {
+          return
+        }
+        const data = snapshot.val() as AuctionEventEnvelope | null
+        if (!data?.eventId) {
+          return
+        }
+        if (!historyReadyRef.current) {
+          // 히스토리 재전송이 완료되기 전 — 펜딩 큐에 보관
+          pendingAuctionEventRef.current = data
+          return
+        }
+        if (!auctionEventLiveRef.current) {
+          // 최초 구독 시 수신되는 초기값은 절대 타임스탬프 사용 (과거 이벤트일 수 있음)
+          auctionEventLiveRef.current = true
+          applyAuctionEvent(data, { isLive: false })
+        } else {
+          applyLiveAuctionEvent(data)
+        }
+      },
+      (error) => {
+        console.error('[auction][realtime] auctionEvent listener error', error)
+        scheduleResubscribe()
+      },
+    )
     unsubs.push(() => auctionEventUnsub())
 
     const auctionEventHistoryRef = ref(rtdb, `signals/${roomId}/auctionEvents`)
     historyReadyRef.current = false
     pendingAuctionEventRef.current = null
     auctionEventHistoryInitRef.current = true
-    const auctionEventHistoryUnsub = onValue(auctionEventHistoryRef, (snapshot) => {
-      const data = snapshot.val() as Record<string, AuctionEventEnvelope> | null
-      if (auctionEventHistoryInitRef.current) {
-        auctionEventHistoryInitRef.current = false
-        if (data) {
-          applyAuctionEventHistory(Object.values(data))
+    const auctionEventHistoryUnsub = onValue(
+      auctionEventHistoryRef,
+      (snapshot) => {
+        const data = snapshot.val() as Record<string, AuctionEventEnvelope> | null
+        if (auctionEventHistoryInitRef.current) {
+          auctionEventHistoryInitRef.current = false
+          if (data) {
+            applyAuctionEventHistory(Object.values(data), { isLive: false })
+          }
+          // 히스토리 재전송 완료 — 펜딩 overwrite-node 이벤트 처리
+          historyReadyRef.current = true
+          if (pendingAuctionEventRef.current) {
+            const pending = pendingAuctionEventRef.current
+            pendingAuctionEventRef.current = null
+            auctionEventLiveRef.current = true
+            applyAuctionEvent(pending, { isLive: false })
+          }
+          return
         }
-        // 히스토리 재전송 완료 — 펜딩 overwrite-node 이벤트 처리
-        historyReadyRef.current = true
-        if (pendingAuctionEventRef.current) {
-          const pending = pendingAuctionEventRef.current
-          pendingAuctionEventRef.current = null
-          auctionEventLiveRef.current = true
-          applyAuctionEvent(pending)
+        if (!data) {
+          return
         }
-        return
-      }
-      if (!data) {
-        return
-      }
-      applyAuctionEventHistory(Object.values(data))
-    })
+        applyAuctionEventHistory(Object.values(data), { isLive: true })
+      },
+      (error) => {
+        console.error('[auction][realtime] auctionEvents listener error', error)
+        scheduleResubscribe()
+      },
+    )
     unsubs.push(() => auctionEventHistoryUnsub())
 
     // 6. RTDB: 실시간 시스템 메시지 감시
     const latestMessageRef = ref(rtdb, `signals/${roomId}/latestMessage`)
     latestMessageInitRef.current = true
-    const latestMessageUnsub = onValue(latestMessageRef, (snapshot) => {
-      if (latestMessageInitRef.current) {
-        latestMessageInitRef.current = false
-        return
-      }
+    const latestMessageUnsub = onValue(
+      latestMessageRef,
+      (snapshot) => {
+        if (latestMessageInitRef.current) {
+          latestMessageInitRef.current = false
+          return
+        }
 
-      const data = snapshot.val() as Message | null
-      if (!data?.id) {
-        return
-      }
+        const data = snapshot.val() as Message | null
+        if (!data?.id) {
+          return
+        }
 
-      if (lastLiveMessageIdRef.current === data.id) {
-        return
-      }
+        if (lastLiveMessageIdRef.current === data.id) {
+          return
+        }
 
-      const existingState = useAuctionStore.getState()
-      const liveEventId = data.event_id ?? data.id
-      const alreadyExists =
-        !!existingState.messagesById[liveEventId] ||
-        existingState.orderedMessageIds.some((id) => {
-          const message = existingState.messagesById[id]
-          return (message?.event_id ?? message?.id) === liveEventId
-        })
-      if (alreadyExists) {
+        const existingState = useAuctionStore.getState()
+        const liveEventId = data.event_id ?? data.id
+        const alreadyExists =
+          !!existingState.messagesById[liveEventId] ||
+          existingState.orderedMessageIds.some((id) => {
+            const message = existingState.messagesById[id]
+            return (message?.event_id ?? message?.id) === liveEventId
+          })
+        if (alreadyExists) {
+          lastLiveMessageIdRef.current = data.id
+          return
+        }
+
         lastLiveMessageIdRef.current = data.id
-        return
-      }
-
-      lastLiveMessageIdRef.current = data.id
-      appendMessage(data)
-    })
+        appendMessage(data)
+      },
+      (error) => {
+        console.error('[auction][realtime] latestMessage listener error', error)
+        scheduleResubscribe()
+      },
+    )
     unsubs.push(() => latestMessageUnsub())
 
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void resyncCanonicalRoomState()
+      }
+    }
+    const handleOnline = () => {
+      void resyncCanonicalRoomState()
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline)
+    }
+
     return () => {
+      cancelled = true
       clearExpiryWakeUp()
+      clearRetryTimer()
+      rescheduleExpiryRef.current = null
+      resyncCanonicalRef.current = null
+      currentPlayerIdRef.current = null
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline)
+      }
       unsubs.forEach((unsub) => unsub())
       bidsUnsubRef.current?.()
+      bidsUnsubRef.current = null
     }
   }, [
     roomId,
     effectiveRole,
+    resubscribeNonce,
     setRealtimeData,
     setRoomNotFound,
     setLotteryPlayer,
@@ -841,6 +1033,5 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
     setMessages,
     appendMessage,
     setAuctionEventRevision,
-    serverTimeOffset,
   ])
 }

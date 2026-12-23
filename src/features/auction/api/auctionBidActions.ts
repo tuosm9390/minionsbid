@@ -100,11 +100,20 @@ export async function broadcastBidEvent(
     });
   }
 
-  // Firestore last_auction_event 저장(onSnapshot fallback용) + 채팅은 독립 처리
+  // Firestore last_auction_event 저장(onSnapshot fallback용):
+  // 빠른 연속 입찰/낙찰과 겹쳐 더 최신 revision의 last_auction_event를 역행 덮어쓰지 않도록 트랜잭션으로 보호
   getAuctionFirestore()
-    .collection("rooms")
-    .doc(roomId)
-    .update({ last_auction_event: event })
+    .runTransaction(async (tx) => {
+      const freshSnap = await tx.get(roomRef);
+      if (!freshSnap.exists) return;
+      const freshData = (freshSnap.data() ?? {}) as AuctionRoomState;
+      const freshRevision = freshData.auction_revision ?? 0;
+      const freshLastEventRevision = freshData.last_auction_event?.revision ?? 0;
+      if (freshRevision !== revision || freshLastEventRevision >= revision) {
+        return;
+      }
+      tx.update(roomRef, { last_auction_event: event });
+    })
     .catch((err) => {
       console.error("[auction] last_auction_event update failed", {
         roomId,

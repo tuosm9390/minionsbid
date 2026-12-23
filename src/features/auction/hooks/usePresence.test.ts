@@ -223,4 +223,63 @@ it('should subscribe to all presence even if role is VIEWER (FR-001)', async () 
 
     expect(setPresenceAuthError).toHaveBeenCalledWith(false)
   })
+
+  it('should re-register presence when .info/connected transitions false to true after disconnect', async () => {
+    const callbacks = new Map<string, (snap: { val: () => unknown }) => void>()
+    ;(ref as unknown as Mock).mockImplementation((_db: unknown, path: string) => ({ path }))
+    ;(onValue as unknown as Mock).mockImplementation(
+      (target: { path: string }, cb: (snap: { val: () => unknown }) => void) => {
+        callbacks.set(target.path, cb)
+        return vi.fn()
+      },
+    )
+
+    renderHook(() => useFirebasePresence({
+      roomId: 'room1',
+      teamId: 'team1',
+      role: 'LEADER',
+      authToken: 'leader-token',
+    }))
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const initialSetCalls = (set as unknown as Mock).mock.calls.length
+    expect(initialSetCalls).toBeGreaterThanOrEqual(1)
+
+    const connectedCb = callbacks.get('.info/connected')
+    expect(connectedCb).toBeDefined()
+
+    connectedCb?.({ val: () => false })
+    connectedCb?.({ val: () => true })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect((set as unknown as Mock).mock.calls.length).toBeGreaterThan(initialSetCalls)
+  })
+
+  it('should not tear down presence when teamName resolves after mount', async () => {
+    const { rerender } = renderHook(
+      ({ teamName }: { teamName?: string }) =>
+        useFirebasePresence({
+          roomId: 'room1',
+          teamId: 'team1',
+          role: 'LEADER',
+          teamName,
+          authToken: 'leader-token',
+        }),
+      { initialProps: { teamName: undefined as string | undefined } },
+    )
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const callsBefore = ensureRoomFirebaseAuth.mock.calls.length
+    rerender({ teamName: '1팀' })
+    await Promise.resolve()
+
+    expect(ensureRoomFirebaseAuth.mock.calls.length).toBe(callsBefore)
+    const nullWrites = (set as unknown as Mock).mock.calls.filter((call) => call[1] === null)
+    expect(nullWrites).toHaveLength(0)
+  })
 })

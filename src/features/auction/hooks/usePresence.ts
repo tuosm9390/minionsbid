@@ -65,6 +65,11 @@ export function useFirebasePresence({
   const setPresenceAuthError = useAuctionStore(s => s.setPresenceAuthError)
   const roomAuthToken = useAuctionStore(s => s.roomAuthToken)
   const localPresenceRef = useRef<PresenceUser | null>(null)
+  const teamNameRef = useRef(teamName)
+
+  useEffect(() => {
+    teamNameRef.current = teamName
+  }, [teamName])
 
   useEffect(() => {
     if (!roomId) return
@@ -165,41 +170,33 @@ export function useFirebasePresence({
         if (cancelled) return
         const { rtdb } = getAuctionClientServices()
 
-        // 1. 로컬 연결 상태 모니터링 (FR-006)
-        const connectedRef = ref(rtdb, '.info/connected')
-        const unsubConnected = onValue(connectedRef, (snap) => {
-          const connected = snap.val() === true
-          logPresenceDebug('connection-state', {
-            roomId,
-            role,
-            teamId,
-            connected,
-          })
-          setLocalConnected(connected)
-        })
-        unsubs.push(unsubConnected)
-
-        // 1-1. 서버 시간 오프셋 추적 (입찰 타이머 동기화용)
-        const offsetRef = ref(rtdb, '.info/serverTimeOffset')
-        const unsubOffset = onValue(offsetRef, (snap) => {
-          setRealtimeData({ serverTimeOffset: snap.val() || 0 })
-        })
-        unsubs.push(unsubOffset)
-
-        // 2. 존재 기록 (LEADER 또는 ORGANIZER만 수행, FR-004)
         if (authUid && shouldRegisterSelf) {
           setPresenceAuthError(false)
           myPresenceRef = ref(rtdb, `presence/${roomId}/${authUid}`)
+        }
 
+        let inFlightRegistration: Promise<void> | null = null
+        let hasRegisteredInitial = false
+
+        const writeSelfPresence = async () => {
+          if (cancelled || !authUid || !shouldRegisterSelf || !myPresenceRef) return
           const record: PresenceRecord = {
             teamId: teamId ?? null,
-            teamName: teamName ?? '',
+            teamName: teamNameRef.current ?? '',
             role,
             connectedAt: serverTimestamp(),
           }
-          onDisconnect(myPresenceRef).remove()
+          const onDisconnectResult = onDisconnect(myPresenceRef).remove()
+          if (
+            onDisconnectResult &&
+            typeof (onDisconnectResult as Promise<unknown>).then === 'function'
+          ) {
+            await onDisconnectResult
+            if (cancelled) return
+          }
           await set(myPresenceRef, record)
           if (cancelled) return
+          hasRegisteredInitial = true
           localPresenceRef.current = {
             teamId: teamId ?? null,
             role: role as PresenceUser['role'],
@@ -212,49 +209,146 @@ export function useFirebasePresence({
           })
         }
 
+        const registerSelfPresence = (isReconnect = false): Promise<void> => {
+          if (cancelled || !authUid || !shouldRegisterSelf || !myPresenceRef) {
+            return Promise.resolve()
+          }
+          if (inFlightRegistration) {
+            return inFlightRegistration
+          }
+          inFlightRegistration = writeSelfPresence()
+            .catch(async (error) => {
+              const message = error instanceof Error ? error.message : String(error)
+              const isPermissionError =
+                message.includes('PERMISSION_DENIED') ||
+                message.includes('permission_denied')
+              if (isReconnect && isPermissionError && effectiveAuthToken && !cancelled) {
+                try {
+                  authUid = await ensureRoomFirebaseAuth({
+                    roomId,
+                    role,
+                    teamId,
+                    token: effectiveAuthToken,
+                  })
+                  if (cancelled || !authUid) return
+                  myPresenceRef = ref(rtdb, `presence/${roomId}/${authUid}`)
+                  await writeSelfPresence()
+                  setPresenceAuthError(false)
+                  return
+                } catch (reAuthError) {
+                  logPresenceDebug('re-auth-failed', {
+                    roomId,
+                    role,
+                    teamId,
+                    error:
+                      reAuthError instanceof Error
+                        ? reAuthError.message
+                        : String(reAuthError),
+                  })
+                }
+              }
+              throw error
+            })
+            .finally(() => {
+              inFlightRegistration = null
+            })
+          return inFlightRegistration
+        }
+
+        // 1. 로컬 연결 상태 모니터링 및 RTDB 재연결 시 presence/onDisconnect 자동 재등록 (FR-006)
+        const connectedRef = ref(rtdb, '.info/connected')
+        let wasConnected = false
+        const unsubConnected = onValue(connectedRef, (snap) => {
+          const connected = snap.val() === true
+          logPresenceDebug('connection-state', {
+            roomId,
+            role,
+            teamId,
+            connected,
+          })
+          setLocalConnected(connected)
+          if (connected && (!wasConnected || !hasRegisteredInitial)) {
+            void registerSelfPresence(hasRegisteredInitial).catch((error) => {
+              logPresenceDebug('re-register-failed', {
+                roomId,
+                role,
+                teamId,
+                error: error instanceof Error ? error.message : String(error),
+              })
+            })
+          }
+          wasConnected = connected
+        })
+        unsubs.push(unsubConnected)
+
+        // 1-1. 서버 시간 오프셋 추적 (입찰 타이머 동기화용)
+        const offsetRef = ref(rtdb, '.info/serverTimeOffset')
+        const unsubOffset = onValue(offsetRef, (snap) => {
+          setRealtimeData({ serverTimeOffset: snap.val() || 0 })
+        })
+        unsubs.push(unsubOffset)
+
+        // 2. 초기 존재 기록 (LEADER 또는 ORGANIZER만 수행, FR-004)
+        if (authUid && shouldRegisterSelf && !hasRegisteredInitial) {
+          await registerSelfPresence(false)
+          if (cancelled) return
+        }
+
         // 3. 전체 presence 구독 (모든 역할 수행, FR-001)
         const allPresenceRef = ref(rtdb, `presence/${roomId}`)
         let presenceDebounceTimer: ReturnType<typeof setTimeout> | null = null
-        const unsubPresence = onValue(allPresenceRef, (snapshot) => {
-          const data = snapshot.val()
+        const unsubPresence = onValue(
+          allPresenceRef,
+          (snapshot) => {
+            const data = snapshot.val()
 
-          const nextPresences: PresenceUser[] = (() => {
-            if (!data) {
+            const nextPresences: PresenceUser[] = (() => {
+              if (!data) {
+                const localPresence = localPresenceRef.current
+                return localPresence ? [localPresence] : []
+              }
+              const presences: PresenceUser[] = Object.values(
+                data as Record<string, { teamId: string | null; role: string | null }>,
+              ).map((p) => ({
+                teamId: p.teamId ?? null,
+                role: (p.role as PresenceUser['role']) ?? null,
+              }))
               const localPresence = localPresenceRef.current
-              return localPresence ? [localPresence] : []
-            }
-            const presences: PresenceUser[] = Object.values(
-              data as Record<string, { teamId: string | null; role: string | null }>,
-            ).map((p) => ({
-              teamId: p.teamId ?? null,
-              role: (p.role as PresenceUser['role']) ?? null,
-            }))
-            const localPresence = localPresenceRef.current
-            const hasLocalPresence =
-              !localPresence ||
-              presences.some(
-                (presence) =>
-                  presence.role === localPresence.role &&
-                  presence.teamId === localPresence.teamId,
-              )
-            return hasLocalPresence || !localPresence
-              ? presences
-              : [...presences, localPresence]
-          })()
+              const hasLocalPresence =
+                !localPresence ||
+                presences.some(
+                  (presence) =>
+                    presence.role === localPresence.role &&
+                    presence.teamId === localPresence.teamId,
+                )
+              return hasLocalPresence || !localPresence
+                ? presences
+                : [...presences, localPresence]
+            })()
 
-          if (presenceDebounceTimer) clearTimeout(presenceDebounceTimer)
-          presenceDebounceTimer = setTimeout(() => {
-            setPresenceLoaded(true)
-            setRealtimeData({ presences: nextPresences })
-            logPresenceDebug('snapshot-applied', {
+            if (presenceDebounceTimer) clearTimeout(presenceDebounceTimer)
+            presenceDebounceTimer = setTimeout(() => {
+              setPresenceLoaded(true)
+              setRealtimeData({ presences: nextPresences })
+              logPresenceDebug('snapshot-applied', {
+                roomId,
+                role,
+                teamId,
+                presenceCount: nextPresences.length,
+                hasLocalPresence: !!localPresenceRef.current,
+              })
+            }, 50)
+          },
+          (error) => {
+            logPresenceDebug('presence-listener-error', {
               roomId,
               role,
               teamId,
-              presenceCount: nextPresences.length,
-              hasLocalPresence: !!localPresenceRef.current,
+              error: error instanceof Error ? error.message : String(error),
             })
-          }, 50)
-        })
+            console.error('[presence] listener error', error)
+          },
+        )
         unsubs.push(unsubPresence)
         unsubs.push(() => { if (presenceDebounceTimer) clearTimeout(presenceDebounceTimer) })
       } catch (error) {
@@ -285,7 +379,6 @@ export function useFirebasePresence({
     roomId,
     teamId,
     role,
-    teamName,
     authToken,
     roomAuthToken,
     disableRoomFirebaseAuth,

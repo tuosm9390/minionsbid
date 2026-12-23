@@ -416,4 +416,82 @@ describe("useBiddingControl", () => {
     expect(result.current.bidAmount).toBe(20);
     expect(useAuctionStore.getState().auctionEventRevision).toBe(7);
   });
+
+  it("입찰 응답보다 더 최신 타 팀 이벤트가 이미 도착했으면 liveBid와 revision을 되돌리지 않는다", async () => {
+    let resolveBid!: (value: { timerEndsAt?: string | null; revision?: number }) => void;
+    (placeBidDirect as Mock).mockImplementation(
+      () => new Promise((resolve) => { resolveBid = resolve; })
+    );
+
+    useAuctionStore.setState({ auctionEventRevision: 4 });
+    const { result } = renderHook(() => useBiddingControl(defaultProps));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.handleBid(); });
+
+    // 내 입찰(rev 5) 응답이 돌아오기 전에 타 팀의 rev 6 이벤트가 먼저 도착
+    act(() => {
+      useAuctionStore.setState({
+        auctionEventRevision: 6,
+        liveBid: {
+          player_id: "p1",
+          team_id: "team-2",
+          amount: 50,
+          created_at: "2026-05-04T12:00:02.000Z",
+        },
+        timerEndsAt: "2026-05-04T12:00:12.000Z",
+      });
+    });
+
+    resolveBid({ timerEndsAt: "2026-05-04T12:00:10.000Z", revision: 5 });
+    await act(async () => { await pending; });
+
+    expect(useAuctionStore.getState().auctionEventRevision).toBe(6);
+    expect(useAuctionStore.getState().liveBid).toMatchObject({
+      team_id: "team-2",
+      amount: 50,
+    });
+    expect(useAuctionStore.getState().timerEndsAt).toBe("2026-05-04T12:00:12.000Z");
+  });
+
+  it("입찰 실패 롤백 시 요청 중 도착한 타 팀의 최신 입찰을 덮어쓰지 않는다", async () => {
+    let resolveFallback!: (value: { error?: string }) => void;
+    (placeBidDirect as Mock).mockResolvedValue({ error: "direct failed" });
+    (placeBid as Mock).mockImplementation(
+      () => new Promise((resolve) => { resolveFallback = resolve; })
+    );
+
+    useAuctionStore.setState({
+      auctionEventRevision: 4,
+      liveBid: {
+        player_id: "p1",
+        team_id: "team-3",
+        amount: 20,
+        created_at: "",
+      },
+    });
+    const { result } = renderHook(() => useBiddingControl(defaultProps));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.handleBid(); });
+
+    // 요청 진행 중 타 팀이 rev 5로 상위 입찰
+    act(() => {
+      useAuctionStore.setState({
+        auctionEventRevision: 5,
+        liveBid: {
+          player_id: "p1",
+          team_id: "team-2",
+          amount: 40,
+          created_at: "",
+        },
+      });
+    });
+
+    resolveFallback({ error: "최소 입찰액은 50P입니다." });
+    await act(async () => { await pending; });
+
+    expect(useAuctionStore.getState().liveBid).toMatchObject({
+      team_id: "team-2",
+      amount: 40,
+    });
+  });
 });

@@ -96,6 +96,9 @@ function mergeSocketTeams(existingTeams: Team[], socketState: SocketAuctionState
 
 export function applySocketAuctionState(socketState: SocketAuctionState) {
   const storeState = useAuctionStore.getState()
+  if (socketState.sequence < storeState.auctionEventRevision) {
+    return
+  }
   const currentBid = socketState.currentBid
   storeState.setLiveBid(
     currentBid
@@ -113,6 +116,8 @@ export function applySocketAuctionState(socketState: SocketAuctionState) {
     timerEndsAt: socketState.timerEndsAt,
     currentPlayerId: socketState.currentPlayerId,
     teams: mergeSocketTeams(storeState.teams, socketState),
+    timerSyncStatus: 'SYNCED',
+    timerSyncLatencyMs: null,
   })
 }
 
@@ -173,19 +178,41 @@ export function subscribeSocketAuctionState(args: {
   const applyState = (state: SocketAuctionState) => {
     applySocketAuctionState(state)
   }
-  socket.on('auction:state', applyState)
-  void socket.timeout(2000).emitWithAck('auction:join').then((result: unknown) => {
-    if (
-      typeof result === 'object' &&
-      result !== null &&
-      'type' in result &&
-      result.type === 'auction:sync' &&
-      'state' in result
-    ) {
-      applySocketAuctionState(result.state as SocketAuctionState)
+  const requestSync = () => {
+    void socket
+      .timeout(2000)
+      .emitWithAck('auction:join')
+      .then((result: unknown) => {
+        if (
+          typeof result === 'object' &&
+          result !== null &&
+          'type' in result &&
+          result.type === 'auction:sync' &&
+          'state' in result
+        ) {
+          applySocketAuctionState(result.state as SocketAuctionState)
+        }
+      })
+      .catch(() => {
+        // 재연결 또는 다음 auction:state 수신에서 자동 복구
+      })
+  }
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      requestSync()
     }
-  })
+  }
+  socket.on('auction:state', applyState)
+  socket.on('connect', requestSync)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+  requestSync()
   return () => {
     socket.off('auction:state', applyState)
+    socket.off('connect', requestSync)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   }
 }

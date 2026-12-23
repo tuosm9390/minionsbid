@@ -101,4 +101,81 @@ describe('placeBidSocketPrimary', () => {
     expect(useAuctionStore.getState().auctionEventRevision).toBe(1)
     expect(useAuctionStore.getState().teams[0].point_balance).toBe(90)
   })
+
+  it('현재 revision보다 오래된 Socket 상태는 무시하고 재연결 시 auction:join으로 재동기화한다', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    const emitWithAck = vi.fn().mockResolvedValue({
+      type: 'auction:sync',
+      state: {
+        roomId: 'room-1',
+        sequence: 5,
+        phase: 'ACTIVE',
+        currentPlayerId: 'player-1',
+        timerEndsAt: '2030-01-01T00:00:20.000Z',
+        lastEventId: 'socket-5',
+        serverTime: 5,
+        currentBid: {
+          eventId: 'socket-5',
+          requestId: 'req-5',
+          playerId: 'player-1',
+          teamId: 'team-blue',
+          amount: 50,
+          createdAt: '2030-01-01T00:00:10.000Z',
+        },
+        teams: [],
+      },
+    })
+    const timeout = vi.fn(() => ({ emitWithAck }))
+    const on = vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+      handlers.set(event, cb)
+    })
+    const off = vi.fn()
+    vi.mocked(io).mockReturnValue({ timeout, on, off } as unknown as ReturnType<typeof io>)
+    ;(window as typeof window & { __AUCTION_SOCKET_URL__?: string }).__AUCTION_SOCKET_URL__ =
+      'http://127.0.0.1:4100'
+
+    const { applySocketAuctionState, subscribeSocketAuctionState } = await import(
+      '@/features/auction/socket/socketAuctionClient'
+    )
+
+    const unsub = subscribeSocketAuctionState({
+      roomId: 'room-1',
+      role: 'VIEWER',
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(useAuctionStore.getState().auctionEventRevision).toBe(5)
+    expect(useAuctionStore.getState().liveBid?.amount).toBe(50)
+
+    // 더 오래된 sequence 4 패킷은 무시해야 함
+    applySocketAuctionState({
+      roomId: 'room-1',
+      sequence: 4,
+      phase: 'ACTIVE',
+      currentPlayerId: 'player-1',
+      timerEndsAt: '2030-01-01T00:00:15.000Z',
+      lastEventId: 'socket-4',
+      serverTime: 4,
+      currentBid: {
+        eventId: 'socket-4',
+        requestId: 'req-4',
+        playerId: 'player-1',
+        teamId: 'team-blue',
+        amount: 40,
+        createdAt: '2030-01-01T00:00:08.000Z',
+      },
+      teams: [],
+    })
+    expect(useAuctionStore.getState().auctionEventRevision).toBe(5)
+    expect(useAuctionStore.getState().liveBid?.amount).toBe(50)
+
+    // Socket.IO reconnect 시 auction:join 재요청
+    handlers.get('connect')?.()
+    await Promise.resolve()
+    expect(emitWithAck).toHaveBeenCalledTimes(2)
+
+    unsub()
+    expect(off).toHaveBeenCalledWith('connect', expect.any(Function))
+  })
 })

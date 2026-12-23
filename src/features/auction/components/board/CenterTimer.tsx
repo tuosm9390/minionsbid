@@ -40,7 +40,16 @@ export function CenterTimer({ timerEndsAt, serverTimeOffset = 0, auctionDuration
       () => setLocalNow(Date.now()),
       isUrgent ? 100 : 200,
     );
-    return () => clearInterval(iv);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setLocalNow(Date.now());
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [isUrgent, serverTimeOffset]);
 
   useEffect(() => {

@@ -167,11 +167,26 @@ export function RoomClient({
 
   useEffect(() => {
     if (!timerEndsAt) return;
-    const timer = setInterval(
-      () => setLocalNow(Date.now()),
-      500,
-    );
-    return () => clearInterval(timer);
+    const syncNow = () => setLocalNow(Date.now());
+    const remainingMs =
+      new Date(timerEndsAt).getTime() - getEstimatedServerNow(serverTimeOffset);
+    // 타이머 만료 정확 시점에 맞춰 1회만 전환해 500ms 폴링 지연과 불필요한 전체 리렌더를 제거
+    const immediateId = window.setTimeout(syncNow, 0);
+    const expiryId =
+      remainingMs > 0
+        ? window.setTimeout(syncNow, remainingMs + 10)
+        : null;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncNow();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearTimeout(immediateId);
+      if (expiryId !== null) window.clearTimeout(expiryId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [serverTimeOffset, timerEndsAt]);
 
   const isExpired = Boolean(timerEndsAt && new Date(timerEndsAt).getTime() <= now);

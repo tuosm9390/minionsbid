@@ -240,7 +240,10 @@ export const useAuctionStore = create<AuctionState>((set) => ({
   })),
   setRoomNotFound: () => set({ roomExists: false, isRoomLoaded: true }),
   setLotteryPlayer: (player) => set({ lotteryPlayer: player }),
-  setAuctionEventRevision: (revision) => set({ auctionEventRevision: revision }),
+  setAuctionEventRevision: (revision) =>
+    set((state) => ({
+      auctionEventRevision: Math.max(state.auctionEventRevision, revision),
+    })),
   setPresenceLoaded: (loaded) => set({ isPresenceLoaded: loaded }),
   setLocalConnected: (connected) => set({ isLocalConnected: connected }),
   setPresenceAuthError: (hasError) => set({ hasPresenceAuthError: hasError }),
