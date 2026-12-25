@@ -122,6 +122,7 @@ export function AuctionBoard(props: AuctionBoardProps) {
   const totalTeams = useAuctionStore((s) => s.totalTeams);
   const teamAssignment = useAuctionStore((s) => s.teamAssignment);
   const serverTimeOffset = useAuctionStore((s) => s.serverTimeOffset);
+  const lotteryStartedAt = useAuctionStore((s) => s.lotteryStartedAt);
 
   const {
     teams,
@@ -323,6 +324,7 @@ export function AuctionBoard(props: AuctionBoardProps) {
                   candidates={props.waitingPlayers}
                   targetPlayer={props.lotteryPlayer!}
                   showEventGameInfo={auctionMode === "SEALED_BID"}
+                  startedAt={lotteryStartedAt}
                   onFinished={() => setLotteryDone(true)}
                 />
                 {props.role === "ORGANIZER" && (

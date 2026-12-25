@@ -5,6 +5,7 @@ import {
   type DocumentData,
   type DocumentReference,
 } from "firebase-admin/firestore";
+import { after } from "next/server";
 import { normalizeAuctionMode } from "@/features/auction/utils/auctionMode";
 import type { AuctionEventEnvelope } from "@/features/auction/utils/auctionRealtime";
 import type {
@@ -121,11 +122,42 @@ export async function sysMsg(
   ]);
 }
 
+/**
+ * 응답을 기다리게 하지 않는 후속 작업이 응답 이후에도 끝까지 실행되도록 등록한다.
+ * 서버리스 환경은 응답 직후 함수를 멈출 수 있어 단순 fire-and-forget은 유실될 수 있다.
+ */
+export function runInBackground(label: string, task: Promise<unknown>): void {
+  const guarded = task.catch((error: unknown) => {
+    console.error(`[auction] ${label} failed`, error);
+  });
+  try {
+    after(guarded);
+  } catch {
+    // 요청 컨텍스트 밖(테스트·스크립트)에서는 이미 시작된 작업이 그대로 진행된다
+  }
+}
+
+/**
+ * 이미 Firestore에 커밋된 이벤트를 전파한다. 전파 실패는 커밋 실패가 아니므로 던지지 않고,
+ * 한 번 재시도한 뒤에는 클라이언트의 room snapshot 수렴에 맡긴다.
+ */
 export async function publishAuctionEvent(event: AuctionEventEnvelope): Promise<void> {
   const { rtdb } = getAuctionServerServices();
-  await rtdb.ref(`signals/${event.roomId}/auctionEvent`).set(event);
+  const eventRef = rtdb.ref(`signals/${event.roomId}/auctionEvent`);
+  try {
+    await eventRef.set(event).catch(() => eventRef.set(event));
+  } catch (error) {
+    console.error("[auction] RTDB publish failed", {
+      roomId: event.roomId,
+      eventId: event.eventId,
+      error,
+    });
+  }
   // 히스토리는 타이머 갱신 경로 밖에서 처리 — 응답 지연에 영향 없음
-  rtdb.ref(`signals/${event.roomId}/auctionEvents/${event.eventId}`).set(event).catch(() => {});
+  runInBackground(
+    "event history write",
+    rtdb.ref(`signals/${event.roomId}/auctionEvents/${event.eventId}`).set(event),
+  );
 }
 
 export function createEventId(type: AuctionEventEnvelope["type"]): string {
@@ -186,13 +218,10 @@ export function toTimestamp(value: Timestamp | null | undefined) {
 }
 
 export function queueSystemMessage(roomId: string, content: string, eventId: string) {
-  void sysMsg(roomId, content, `${eventId}:system`).catch((error) => {
-    console.error("[auction] async sysMsg failed", {
-      roomId,
-      eventId,
-      error,
-    });
-  });
+  runInBackground(
+    `async sysMsg (${roomId}, ${eventId})`,
+    sysMsg(roomId, content, `${eventId}:system`),
+  );
 }
 
 /**
@@ -201,7 +230,7 @@ export function queueSystemMessage(roomId: string, content: string, eventId: str
  */
 export function pruneAuctionEventHistory(roomId: string, currentRevision: number) {
   const { rtdb } = getAuctionServerServices();
-  rtdb
+  const prune = rtdb
     .ref(`signals/${roomId}/auctionEvents`)
     .orderByChild("revision")
     .endBefore(currentRevision)
@@ -213,8 +242,8 @@ export function pruneAuctionEventHistory(roomId: string, currentRevision: number
         updates[child.key!] = null;
       });
       return rtdb.ref(`signals/${roomId}/auctionEvents`).update(updates);
-    })
-    .catch(() => {});
+    });
+  runInBackground("event history prune", prune);
 }
 
 export function getSealedBidPatch(roomData: AuctionRoomState): SealedBidState {

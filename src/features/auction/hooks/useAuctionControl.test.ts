@@ -188,4 +188,31 @@ describe('useAuctionControl', () => {
       vi.useRealTimers()
     }
   })
+
+  it('낙찰 요청이 일시적으로 실패하면 알림 없이 재시도한다', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      vi.mocked(awardPlayer).mockReset()
+      vi.mocked(awardPlayer).mockRejectedValueOnce(new Error('network')).mockResolvedValue({})
+      vi.mocked(window.alert).mockClear()
+      const timerEndsAt = new Date(Date.now() + 100).toISOString()
+      renderHook(() =>
+        useAuctionControl({
+          roomId: 'room-1',
+          effectiveRole: 'ORGANIZER',
+          organizerToken: 'organizer-token',
+          players: [inAuctionPlayer],
+          currentPlayerId: 'player-1',
+          timerEndsAt,
+        }),
+      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(awardPlayer).toHaveBeenCalledTimes(2)
+      expect(window.alert).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })

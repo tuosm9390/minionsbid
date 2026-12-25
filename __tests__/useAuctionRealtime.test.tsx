@@ -1463,4 +1463,131 @@ describe('useFirebaseRealtime', () => {
     expect(clientAState.auctionEventRevision).toBe(6)
     expect(clientAState.liveBidAmount).toBe(200)
   })
+
+  describe('다중 화면 동기화 회귀 방지', () => {
+    const ts = (iso: string) => ({ toDate: () => new Date(iso) })
+    const started = {
+      eventId: 'start-5',
+      revision: 5,
+      roomId: 'room-1',
+      type: 'AUCTION_STARTED',
+      serverCreatedAt: '2026-05-04T12:00:00.000Z',
+      currentPlayerId: 'player-1',
+      timerEndsAt: '2026-05-04T12:00:10.000Z',
+      timerDurationMs: 10_000,
+    }
+    const room = {
+      name: '테스트방',
+      current_player_id: 'player-1',
+      created_at: ts('2026-05-04T11:00:00.000Z'),
+      timer_ends_at: ts('2026-05-04T12:00:10.000Z'),
+      auction_revision: 5,
+      last_auction_event: started,
+    }
+    const bid = {
+      event_id: 'bid-6',
+      player_id: 'player-1',
+      team_id: 'team-2',
+      amount: 110,
+      created_at: '2026-05-04T12:00:01.000Z',
+    }
+
+    beforeEach(() => {
+      useAuctionStore.setState({
+        serverTimeOffset: 0,
+        timerSyncStatus: 'SYNCED',
+        currentPlayerId: null,
+      })
+    })
+
+    it('last_auction_event가 이전 이벤트여도 커밋된 direct bid를 바로 표시한다', () => {
+      setNow('2026-05-04T12:00:01.000Z')
+      renderHook(() => useFirebaseRealtime('room-1', 'VIEWER'))
+      act(() => emitRoomSnapshot(room))
+      act(() => emitRoomSnapshot({ ...room, auction_revision: 6, active_bid: bid }))
+      expect(useAuctionStore.getState().liveBid).toMatchObject({ team_id: 'team-2', amount: 110 })
+      expect(useAuctionStore.getState().auctionEventRevision).toBe(6)
+
+      // 뒤늦게 도착한 이전 입찰 이벤트가 화면을 되돌리지 않는다
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', {
+        ...started, eventId: 'late', type: 'BID_PLACED', liveBid: { ...bid, amount: 50 },
+      }))
+      expect(useAuctionStore.getState().liveBid?.amount).toBe(110)
+    })
+
+    it('경매 도중 입장해도 오래된 마지막 이벤트 때문에 입찰이 잠기지 않는다', () => {
+      setNow('2026-05-04T12:00:04.000Z')
+      renderHook(() => useFirebaseRealtime('room-1', 'LEADER'))
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', started))
+      expect(useAuctionStore.getState().timerSyncStatus).toBe('SYNCED')
+      act(() => emitRoomSnapshot(room))
+      expect(useAuctionStore.getState().timerSyncStatus).toBe('SYNCED')
+    })
+
+    it('실시간 이벤트가 늦으면 STALE로 표시하고 정본 snapshot이 오면 해제한다', () => {
+      setNow('2026-05-04T12:00:01.000Z')
+      renderHook(() => useFirebaseRealtime('room-1', 'LEADER'))
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', started))
+      vi.setSystemTime(new Date('2026-05-04T12:00:06.000Z'))
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', {
+        ...started, eventId: 'bid-6', revision: 6, type: 'BID_PLACED', liveBid: bid,
+        serverCreatedAt: '2026-05-04T12:00:01.000Z',
+      }))
+      expect(useAuctionStore.getState().timerSyncStatus).toBe('STALE')
+      act(() => emitRoomSnapshot({ ...room, auction_revision: 6, active_bid: bid }))
+      expect(useAuctionStore.getState().timerSyncStatus).toBe('SYNCED')
+    })
+
+    it('서버 시계 보정값이 바뀌어도 구독을 유지하고 만료 예약만 다시 잡는다', async () => {
+      setNow('2026-05-04T12:00:05.000Z')
+      renderHook(() => useFirebaseRealtime('room-1', 'VIEWER'))
+      act(() => emitRoomSnapshot(room))
+      const count = roomSnapshotListeners.length + genericSnapshotListeners.length
+      act(() => useAuctionStore.setState({ serverTimeOffset: 4_000 }))
+      expect(roomSnapshotListeners.length + genericSnapshotListeners.length).toBe(count)
+
+      // 보정 후 서버 시각은 12:00:09 → 만료(1초) + 유예(1.5초) 뒤 복구
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_600) })
+      expect(recoverExpiredAuction).toHaveBeenCalledTimes(1)
+    })
+
+    it('재개 이벤트는 최고 입찰을 유지한다', () => {
+      renderHook(() => useFirebaseRealtime('room-1', 'VIEWER'))
+      const emit = (type: string, revision: number, timerEndsAt: string | null) =>
+        act(() => emitAuctionEvent('signals/room-1/auctionEvent', {
+          ...started, eventId: `${type}-${revision}`, type, revision, timerEndsAt,
+          timerDurationMs: null, liveBid: bid,
+        }))
+      emit('BID_PLACED', 6, started.timerEndsAt)
+      emit('AUCTION_PAUSED', 7, null)
+      emit('AUCTION_RESUMED', 8, '2026-05-04T12:00:30.000Z')
+      expect(useAuctionStore.getState().liveBid).toMatchObject({ team_id: 'team-2', amount: 110 })
+    })
+
+    it('200ms 이내 차이여도 서버 종료 시각을 그대로 사용한다', () => {
+      renderHook(() => useFirebaseRealtime('room-1', 'VIEWER'))
+      useAuctionStore.setState({ timerEndsAt: '2026-05-04T12:00:10.150Z' })
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', started))
+      expect(useAuctionStore.getState().timerEndsAt).toBe('2026-05-04T12:00:10.000Z')
+    })
+
+    it('만료 복구가 실패하면 재시도하고, 최신 이벤트가 오면 멈춘다', async () => {
+      setNow('2026-05-04T12:00:12.000Z')
+      recoverExpiredAuction
+        .mockRejectedValueOnce(new Error('network'))
+        .mockResolvedValue({ recovered: false })
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      renderHook(() => useFirebaseRealtime('room-1', 'VIEWER'))
+      act(() => emitRoomSnapshot(room))
+      expect(recoverExpiredAuction).toHaveBeenCalledTimes(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_100) })
+      expect(recoverExpiredAuction).toHaveBeenCalledTimes(2)
+      act(() => emitAuctionEvent('signals/room-1/auctionEvent', {
+        ...started, eventId: 'unsold', revision: 6, type: 'PLAYER_UNSOLD', timerEndsAt: null,
+      }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+      expect(recoverExpiredAuction).toHaveBeenCalledTimes(2)
+      errorSpy.mockRestore()
+    })
+  })
 })

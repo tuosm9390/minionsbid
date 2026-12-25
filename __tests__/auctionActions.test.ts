@@ -9,6 +9,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
   placeBid,
   awardPlayer,
+  broadcastBidEvent,
   recoverExpiredAuction,
   startAuction,
   completeSealedBidReveal,
@@ -128,6 +129,7 @@ vi.mock('firebase-admin/database', () => ({
     ref: vi.fn().mockReturnValue({
       set: vi.fn().mockResolvedValue(undefined),
       update: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
       orderByChild: vi.fn().mockReturnThis(),
       endBefore: vi.fn().mockReturnThis(),
       get: vi.fn().mockResolvedValue({
@@ -414,6 +416,49 @@ describe('awardPlayer', () => {
       .mockResolvedValueOnce(makeSnap({ point_balance: 500, name: '팀A' })) // team in tx
     const result = await awardPlayer(roomId, playerId, 'organizer-token')
     expect(result.error).toBeUndefined()
+  })
+})
+
+describe('낙찰·입찰 전파 경합', () => {
+  beforeEach(resetMocks)
+
+  const captureTransaction = () => {
+    const update = vi.fn()
+    mockRunTransaction.mockImplementationOnce(async (fn: (tx: unknown) => Promise<void>) =>
+      fn({ get: (ref: { get: () => unknown }) => ref.get(), update, set: vi.fn() }),
+    )
+    return update
+  }
+
+  it.each([
+    ['일시정지 중(타이머 없음)이면 낙찰하지 않는다', null, 0],
+    ['만료된 타이머면 낙찰 처리한다', makeTimestamp(Date.now() - 2000), 3],
+  ])('%s', async (_name, timer, updateCount) => {
+    const update = captureTransaction()
+    mockDocGet
+      .mockResolvedValueOnce(makeSnap({ current_player_id: 'player-1', timer_ends_at: timer }))
+      .mockResolvedValueOnce(makeSnap({ status: 'IN_AUCTION', name: '홍길동' }))
+    const result = await awardPlayer('room-1', 'player-1', 'organizer-token')
+    expect(result.error).toBeUndefined()
+    expect(update).toHaveBeenCalledTimes(updateCount)
+  })
+
+  it.each([
+    ['같은 revision이면 입찰 이벤트를 저장한다', 6, 1],
+    ['더 최신 이벤트가 커밋됐으면 덮어쓰지 않는다', 7, 0],
+  ])('broadcastBidEvent: %s', async (_name, freshRevision, updateCount) => {
+    const update = captureTransaction()
+    mockDocGet
+      .mockResolvedValueOnce(makeSnap({
+        auction_revision: 6,
+        active_bid: { player_id: 'player-1', team_id: 'team-1', amount: 50 },
+      }))
+      .mockResolvedValueOnce(makeSnap({ name: '팀A' }))
+      .mockResolvedValueOnce(makeSnap({ auction_revision: freshRevision }))
+    await broadcastBidEvent('room-1', 'player-1', 'team-1', 'token', 50, 6)
+    await vi.waitFor(() => expect(mockDocGet).toHaveBeenCalledTimes(3))
+    await Promise.resolve()
+    expect(update).toHaveBeenCalledTimes(updateCount)
   })
 })
 

@@ -223,4 +223,54 @@ it('should subscribe to all presence even if role is VIEWER (FR-001)', async () 
 
     expect(setPresenceAuthError).toHaveBeenCalledWith(false)
   })
+
+  describe('재접속', () => {
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 10))
+    const listener = (path: string) =>
+      (onValue as unknown as Mock).mock.calls.find(
+        (call) => (call[0] as { path: string }).path === path,
+      )![1] as (snap: { val: () => unknown }) => void
+
+    beforeEach(() => {
+      ;(ref as unknown as Mock).mockImplementation((_db: unknown, path: string) => ({ path }))
+      ;(set as unknown as Mock).mockResolvedValue(undefined)
+    })
+
+    const setup = async () => {
+      renderHook(() => useFirebasePresence({
+        roomId: 'room1', teamId: 'team1', role: 'LEADER', authToken: 'leader-token',
+      }))
+      await flush()
+      listener('.info/connected')({ val: () => true })
+      await flush()
+      expect(set).toHaveBeenCalledTimes(1)
+    }
+
+    it('연결이 끊겼다가 돌아오면 접속 기록을 다시 등록한다', async () => {
+      await setup()
+      listener('.info/connected')({ val: () => false })
+      listener('.info/connected')({ val: () => true })
+      await flush()
+      expect(set).toHaveBeenCalledTimes(2)
+    })
+
+    it('이전 연결 정리가 늦게 실행돼 내 기록이 지워지면 복구한다', async () => {
+      await setup()
+      listener('presence/room1')({ val: () => ({ other: { teamId: 't2', role: 'LEADER' } }) })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(set).toHaveBeenCalledTimes(2)
+    })
+
+    it('재등록이 거부되면 반복해서 시도하지 않는다', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      await setup()
+      ;(set as unknown as Mock).mockRejectedValue(new Error('PERMISSION_DENIED'))
+      listener('presence/room1')({ val: () => null })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      listener('presence/room1')({ val: () => null })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(set).toHaveBeenCalledTimes(2)
+      errorSpy.mockRestore()
+    })
+  })
 })

@@ -11,7 +11,10 @@
     "signals": {
       "$roomId": {
         ".read": true,
-        ".write": false
+        ".write": false,
+        "auctionEvents": {
+          ".indexOn": ["revision"]
+        }
       }
     },
     "timerLabSignals": {

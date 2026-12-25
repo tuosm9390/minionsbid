@@ -71,6 +71,12 @@ test('keeps direct bid state consistent across compatibility projects', async ({
   expect(response.ok()).toBeTruthy()
   const fixture = (await response.json()) as AuctionFixtureResetResponse
 
+  // 첫 페이지 로드(dev 콜드 컴파일 포함) 중 경매가 끝나지 않도록 테스트 경매 시간만 늘린다
+  const extended = await request.post('/api/e2e/auction-fixture/command', {
+    data: { roomId: fixture.roomId, action: 'startAuction', durationMs: 60_000 },
+  })
+  expect(extended.ok()).toBeTruthy()
+
   const contextOptions = contextOptionsForProject(testInfo.project.name)
   const blueContext = await browser.newContext(contextOptions)
   const redContext = await browser.newContext(contextOptions)

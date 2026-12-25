@@ -398,6 +398,8 @@ describe("SealedBidBoard", () => {
         />,
       );
 
+      // 공개 카드 수 초기화(microtask)가 끝난 뒤 타이머를 진행한다
+      await act(async () => {});
       await act(async () => {
         vi.advanceTimersByTime(250);
       });
