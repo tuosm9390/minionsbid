@@ -97,14 +97,15 @@ describe("useBiddingControl", () => {
     expect(result.current.canBid).toBe(true);
   });
 
-  it("다른 팀이 입찰했을 때 최소 입찰가 변경 시 bidAmount가 업데이트됨", () => {
+  it("다른 팀이 입찰했을 때 최소 입찰가 변경 시 bidAmount가 업데이트됨", async () => {
     const { result, rerender } = renderHook(
       (props) => useBiddingControl(props),
       { initialProps: defaultProps },
     );
 
     // 최소 입찰가가 50으로 변경됨
-    rerender({ ...defaultProps, minBid: 50 });
+    // 금액 갱신은 microtask에서 실행되므로 비동기 act로 완료를 기다린다
+    await act(async () => { rerender({ ...defaultProps, minBid: 50 }); });
 
     expect(result.current.bidAmount).toBe(50);
   });
@@ -415,5 +416,43 @@ describe("useBiddingControl", () => {
     expect(placeBid).toHaveBeenCalledWith("room-1", "p1", "team-1", 10, "leader-token");
     expect(result.current.bidAmount).toBe(20);
     expect(useAuctionStore.getState().auctionEventRevision).toBe(7);
+  });
+
+  describe("동시 입찰 회귀 방지", () => {
+    const rivalBid = {
+      event_id: "rival", player_id: "p1", team_id: "team-2", amount: 50, created_at: "",
+    };
+    const rivalTimer = "2030-01-01T00:00:05.000Z";
+    const rivalArrives = (revision: number) =>
+      useAuctionStore.setState({
+        liveBid: rivalBid, timerEndsAt: rivalTimer, auctionEventRevision: revision,
+      });
+
+    it("내 입찰이 실패해도 그 사이 도착한 상대 입찰과 타이머를 지우지 않는다", async () => {
+      const shortTimer = new Date(Date.now() + 3000).toISOString();
+      (placeBidDirect as Mock).mockResolvedValue({ error: "direct failed" });
+      (placeBid as Mock).mockImplementation(async () => {
+        rivalArrives(6);
+        return { error: "최소 입찰액은 60P입니다." };
+      });
+      const { result } = renderHook(() =>
+        useBiddingControl({ ...defaultProps, timerEndsAt: shortTimer }),
+      );
+      await act(async () => { await result.current.handleBid(); });
+      expect(useAuctionStore.getState().liveBid).toEqual(rivalBid);
+      expect(useAuctionStore.getState().timerEndsAt).toBe(rivalTimer);
+    });
+
+    it("늦게 온 성공 응답이 더 최신 입찰과 revision을 되돌리지 않는다", async () => {
+      (placeBidDirect as Mock).mockImplementation(async () => {
+        rivalArrives(7);
+        return { revision: 6, timerEndsAt: "2030-01-01T00:00:01.000Z" };
+      });
+      const { result } = renderHook(() => useBiddingControl(defaultProps));
+      await act(async () => { await result.current.handleBid(); });
+      expect(useAuctionStore.getState().auctionEventRevision).toBe(7);
+      expect(useAuctionStore.getState().liveBid).toEqual(rivalBid);
+      expect(useAuctionStore.getState().timerEndsAt).toBe(rivalTimer);
+    });
   });
 });

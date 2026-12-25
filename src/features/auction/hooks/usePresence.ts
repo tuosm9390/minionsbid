@@ -5,6 +5,7 @@ import { ref, set, onDisconnect, onValue, serverTimestamp } from 'firebase/datab
 import { useAuctionStore, type PresenceUser } from '../store/useAuctionStore'
 import { getAuctionClientServices } from '../realtime/clientAdapter'
 import { ensureRoomFirebaseAuth } from '@/lib/firebase'
+const PRESENCE_HEAL_DELAY_MS = 500
 const E2E_AUCTION_FIXTURE = process.env.NEXT_PUBLIC_E2E_AUCTION_FIXTURE === '1'
 
 interface PresenceOptions {
@@ -165,6 +166,31 @@ export function useFirebasePresence({
         if (cancelled) return
         const { rtdb } = getAuctionClientServices()
 
+        // 연결이 끊기면 서버의 onDisconnect가 접속 기록을 지우므로 재접속마다 다시 등록해야 한다
+        let isConnected = false
+        let hasConnectedOnce = false
+        let isRegistered = false
+        const registerSelf = async () => {
+          if (!authUid || !shouldRegisterSelf || cancelled) return
+          myPresenceRef = ref(rtdb, `presence/${roomId}/${authUid}`)
+          const record: PresenceRecord = {
+            teamId: teamId ?? null,
+            teamName: teamName ?? '',
+            role,
+            connectedAt: serverTimestamp(),
+          }
+          void onDisconnect(myPresenceRef).remove()
+          await set(myPresenceRef, record)
+          isRegistered = true
+        }
+        const reRegisterSelf = () => {
+          registerSelf().catch((error: unknown) => {
+            // 권한 오류로 반복 등록하지 않도록 다음 재접속까지 자동 복구를 멈춘다
+            isRegistered = false
+            console.error('[presence] re-register failed', error)
+          })
+        }
+
         // 1. 로컬 연결 상태 모니터링 (FR-006)
         const connectedRef = ref(rtdb, '.info/connected')
         const unsubConnected = onValue(connectedRef, (snap) => {
@@ -176,6 +202,10 @@ export function useFirebasePresence({
             connected,
           })
           setLocalConnected(connected)
+          isConnected = connected
+          if (!connected) return
+          if (hasConnectedOnce) reRegisterSelf()
+          hasConnectedOnce = true
         })
         unsubs.push(unsubConnected)
 
@@ -189,16 +219,7 @@ export function useFirebasePresence({
         // 2. 존재 기록 (LEADER 또는 ORGANIZER만 수행, FR-004)
         if (authUid && shouldRegisterSelf) {
           setPresenceAuthError(false)
-          myPresenceRef = ref(rtdb, `presence/${roomId}/${authUid}`)
-
-          const record: PresenceRecord = {
-            teamId: teamId ?? null,
-            teamName: teamName ?? '',
-            role,
-            connectedAt: serverTimestamp(),
-          }
-          onDisconnect(myPresenceRef).remove()
-          await set(myPresenceRef, record)
+          await registerSelf()
           if (cancelled) return
           localPresenceRef.current = {
             teamId: teamId ?? null,
@@ -215,8 +236,17 @@ export function useFirebasePresence({
         // 3. 전체 presence 구독 (모든 역할 수행, FR-001)
         const allPresenceRef = ref(rtdb, `presence/${roomId}`)
         let presenceDebounceTimer: ReturnType<typeof setTimeout> | null = null
+        let presenceHealTimer: ReturnType<typeof setTimeout> | null = null
         const unsubPresence = onValue(allPresenceRef, (snapshot) => {
           const data = snapshot.val()
+
+          // 이전 연결의 onDisconnect가 재접속 이후 늦게 실행돼 내 기록을 지운 경우 다시 등록한다
+          if (presenceHealTimer) clearTimeout(presenceHealTimer)
+          if (authUid && isRegistered && !data?.[authUid]) {
+            presenceHealTimer = setTimeout(() => {
+              if (isConnected && isRegistered) reRegisterSelf()
+            }, PRESENCE_HEAL_DELAY_MS)
+          }
 
           const nextPresences: PresenceUser[] = (() => {
             if (!data) {
@@ -256,7 +286,10 @@ export function useFirebasePresence({
           }, 50)
         })
         unsubs.push(unsubPresence)
-        unsubs.push(() => { if (presenceDebounceTimer) clearTimeout(presenceDebounceTimer) })
+        unsubs.push(() => {
+          if (presenceDebounceTimer) clearTimeout(presenceDebounceTimer)
+          if (presenceHealTimer) clearTimeout(presenceHealTimer)
+        })
       } catch (error) {
         logPresenceDebug('setup-failed', {
           roomId,

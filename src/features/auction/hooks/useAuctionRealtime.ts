@@ -36,6 +36,7 @@ import {
   getAuctionExpiryWakeUpDelay,
   getAuctionRecoveryKey,
   shouldRecoverExpiredAuction,
+  type AppliedAuctionRealtimeState,
   type AuctionEventEnvelope,
 } from '../utils/auctionRealtime'
 import { recordAuctionLatencyMarker } from '../utils/latencyDebug'
@@ -111,6 +112,9 @@ interface FirestoreMessageData {
 const LATENCY_DEBUG = process.env.NEXT_PUBLIC_DEBUG_LATENCY === '1'
 const E2E_AUCTION_FIXTURE = process.env.NEXT_PUBLIC_E2E_AUCTION_FIXTURE === '1'
 const RECOVERY_GRACE_MS = 1_500
+const RECOVERY_RETRY_DELAY_MS = 2_000
+const RECOVERY_MAX_ATTEMPTS = 5
+const TIMER_SYNCED = { timerSyncStatus: 'SYNCED' as const, timerSyncLatencyMs: null }
 
 function getTimerSyncState(serverCreatedAt: string | undefined, serverTimeOffset: number) {
   if (!serverCreatedAt) return { timerSyncStatus: 'SYNCED' as const, timerSyncLatencyMs: null }
@@ -204,6 +208,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
   const bidsUnsubRef = useRef<Unsubscribe | null>(null)
   const lastRecoveryKeyRef = useRef<string | null>(null)
   const expiryWakeUpTimeoutRef = useRef<number | null>(null)
+  const rescheduleExpiryRef = useRef<(() => void) | null>(null)
   const latestMessageInitRef = useRef(true)
   const lastLiveMessageIdRef = useRef<string | null>(null)
   const auctionEventHistoryInitRef = useRef(true)
@@ -214,12 +219,69 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
   useEffect(() => {
     if (!roomId) return
     auctionEventLiveRef.current = false
+    let disposed = false
+    let recoveryRetryTimeout: number | null = null
+    let scheduledExpiry: [string, string, number] | null = null
+
+    // 시계 보정값은 구독을 다시 만들지 않도록 사용 시점에 store에서 읽는다
+    const getServerTimeOffset = () => useAuctionStore.getState().serverTimeOffset
+
+    // 한 이벤트의 결과는 한 번에 반영해 중간 상태가 화면에 노출되지 않게 한다
+    const commitAppliedState = (
+      next: AppliedAuctionRealtimeState,
+      event: AuctionEventEnvelope,
+    ) => {
+      setRealtimeData({
+        players: next.players,
+        teams: next.teams,
+        timerEndsAt: next.timerEndsAt,
+        currentPlayerId: next.currentPlayerId,
+        sealedBid: next.sealedBid,
+        liveBid: next.liveBid,
+        lotteryPlayer: next.lotteryPlayer,
+        auctionEventRevision: next.revision,
+        ...(event.type === 'LOTTERY_DRAWN'
+          ? { lotteryStartedAt: event.serverCreatedAt }
+          : {}),
+      })
+    }
 
     const clearExpiryWakeUp = () => {
       if (expiryWakeUpTimeoutRef.current !== null) {
         window.clearTimeout(expiryWakeUpTimeoutRef.current)
         expiryWakeUpTimeoutRef.current = null
       }
+    }
+
+    // 실패하거나 서버가 아직 만료로 보지 않으면 다시 시도한다 (0초에서 멈추는 상황 방지)
+    const runRecovery = async (
+      recoveryKey: string,
+      currentPlayerId: string,
+      revision: number,
+      attempt = 1,
+    ) => {
+      let shouldRetry = false
+      try {
+        const result = await recoverExpiredAuction(roomId)
+        shouldRetry = !!result?.error || result?.recovered === false
+      } catch (error) {
+        console.error('[auction] expired auction recovery failed', { roomId, error })
+        shouldRetry = true
+      }
+      if (!shouldRetry || disposed || attempt >= RECOVERY_MAX_ATTEMPTS) return
+      if (lastRecoveryKeyRef.current !== recoveryKey) return
+
+      recoveryRetryTimeout = window.setTimeout(() => {
+        const state = useAuctionStore.getState()
+        if (
+          lastRecoveryKeyRef.current !== recoveryKey ||
+          state.currentPlayerId !== currentPlayerId ||
+          state.auctionEventRevision > revision
+        ) {
+          return
+        }
+        void runRecovery(recoveryKey, currentPlayerId, revision, attempt + 1)
+      }, RECOVERY_RETRY_DELAY_MS)
     }
 
     const triggerRecovery = (
@@ -236,7 +298,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         currentPlayerId,
         timerEndsAt,
         graceMs: RECOVERY_GRACE_MS,
-        now: getEstimatedServerNow(serverTimeOffset),
+        now: getEstimatedServerNow(getServerTimeOffset()),
         recoveryKey: getAuctionRecoveryKey({
           currentPlayerId,
           timerEndsAt,
@@ -246,7 +308,8 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       })
       if (recovery.shouldRecover && recovery.recoveryKey) {
         lastRecoveryKeyRef.current = recovery.recoveryKey
-        void recoverExpiredAuction(roomId)
+        if (recoveryRetryTimeout !== null) window.clearTimeout(recoveryRetryTimeout)
+        void runRecovery(recovery.recoveryKey, currentPlayerId, revision)
       }
     }
 
@@ -256,20 +319,31 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       revision: number,
     ) => {
       clearExpiryWakeUp()
+      scheduledExpiry = null
       if (!timerEndsAt || !currentPlayerId) {
         lastRecoveryKeyRef.current = null
         return
       }
+      scheduledExpiry = [timerEndsAt, currentPlayerId, revision]
 
       const delay = getAuctionExpiryWakeUpDelay(
         timerEndsAt,
-        getEstimatedServerNow(serverTimeOffset),
+        getEstimatedServerNow(getServerTimeOffset()),
         RECOVERY_GRACE_MS,
       )
       expiryWakeUpTimeoutRef.current = window.setTimeout(() => {
         expiryWakeUpTimeoutRef.current = null
         triggerRecovery(timerEndsAt, currentPlayerId, revision)
       }, delay)
+    }
+    rescheduleExpiryRef.current = () => {
+      if (scheduledExpiry) scheduleExpiryWakeUp(...scheduledExpiry)
+    }
+    const disposeTimers = () => {
+      disposed = true
+      clearExpiryWakeUp()
+      if (recoveryRetryTimeout !== null) window.clearTimeout(recoveryRetryTimeout)
+      rescheduleExpiryRef.current = null
     }
 
     if (E2E_AUCTION_FIXTURE) {
@@ -338,16 +412,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
             const next = applyAuctionEventToState(useAuctionStore.getState(), data.lastAuctionEvent)
             if (next.applied) {
               recordBidLatencyFromEvent(data.lastAuctionEvent, 'room-fallback')
-              setLiveBid(next.liveBid)
-              setLotteryPlayer(next.lotteryPlayer)
-              setAuctionEventRevision(next.revision)
-              setRealtimeData({
-                players: next.players,
-                teams: next.teams,
-                timerEndsAt: next.timerEndsAt,
-                currentPlayerId: next.currentPlayerId,
-                sealedBid: next.sealedBid,
-              })
+              commitAppliedState(next, data.lastAuctionEvent)
             }
           }
           if (
@@ -374,6 +439,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       }, 100)
       return () => {
         cancelled = true
+        disposeTimers()
         window.clearInterval(intervalId)
       }
     }
@@ -425,10 +491,6 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       // >= 대신 > 사용: 같은 revision의 RTDB 이벤트가 먼저 적용되었을 때 Firestore snapshot이 덮어쓰는 것 방지
       const snapshotIsCurrentOrNewer = roomRevision > currentAuctionRevision
       const fallbackEvent = data.last_auction_event ?? null
-      const snapshotTimerSync = getTimerSyncState(
-        fallbackEvent?.serverCreatedAt,
-        serverTimeOffset,
-      )
 
       setRealtimeData({
         roomName: data.name ?? null,
@@ -465,7 +527,8 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
           // timerEndsAt은 RTDB 이벤트(applyLiveAuctionEvent)가 브라우저 클럭 기준으로 관리
           currentPlayerId: data.current_player_id ?? null,
         }),
-        ...(data.timer_ends_at ? snapshotTimerSync : {}),
+        // 서버에서 받은 snapshot은 현재 정본이다. 마지막 이벤트가 오래됐다는 이유로 입찰을 막지 않는다.
+        ...(snap.metadata?.fromCache ? {} : TIMER_SYNCED),
       })
       const currentPlayerId = data.current_player_id ?? null
 
@@ -476,7 +539,10 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         roomRevision >= useAuctionStore.getState().auctionEventRevision
       ) {
         currentPlayerIdRef.current = newPlayerId
-        setLiveBid(null)
+        // 재구독으로 같은 선수를 다시 받은 경우에는 이미 적용된 최고 입찰을 유지한다
+        if (useAuctionStore.getState().liveBid?.player_id !== newPlayerId) {
+          setLiveBid(null)
+        }
         // LOTTERY_DRAWN 단계에서는 플레이어가 WAITING 상태를 유지해야 하므로 IN_AUCTION 투영 생략
         if (data.last_auction_event?.type !== 'LOTTERY_DRAWN') {
           projectCurrentPlayerIntoStore(newPlayerId)
@@ -521,16 +587,31 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
         const next = applyAuctionEventToState(useAuctionStore.getState(), resolvedFallbackEvent)
         if (next.applied) {
           recordBidLatencyFromEvent(fallbackEvent, 'room-fallback')
-          setLiveBid(next.liveBid)
-          setLotteryPlayer(next.lotteryPlayer)
-          setAuctionEventRevision(next.revision)
-          setRealtimeData({
-            players: next.players,
-            teams: next.teams,
-            timerEndsAt: next.timerEndsAt,
-            currentPlayerId: next.currentPlayerId,
-            sealedBid: next.sealedBid,
-          })
+          commitAppliedState(next, resolvedFallbackEvent)
+        }
+
+        // direct bid는 last_auction_event 없이 revision만 올린다. 이벤트보다 앞선 revision의
+        // 입찰은 이미 커밋된 정본이므로 후속 broadcast를 기다리지 않고 바로 적용한다.
+        if (fallbackEvent.revision < roomRevision && isCommittedBidSnapshot(data)) {
+          const activeBid = data.active_bid as LiveBidState
+          const committedBidEvent: AuctionEventEnvelope = {
+            eventId: activeBid.event_id ?? `room-bid-${roomRevision}`,
+            revision: roomRevision,
+            roomId,
+            type: 'BID_PLACED',
+            serverCreatedAt: activeBid.created_at,
+            currentPlayerId: data.current_player_id ?? null,
+            timerEndsAt: timestampToISO(data.timer_ends_at),
+            liveBid: activeBid,
+          }
+          const nextBid = applyAuctionEventToState(
+            useAuctionStore.getState(),
+            committedBidEvent,
+          )
+          if (nextBid.applied) {
+            recordBidLatencyFromEvent(committedBidEvent, 'room-fallback')
+            commitAppliedState(nextBid, committedBidEvent)
+          }
         }
       } else if (
         roomRevision > useAuctionStore.getState().auctionEventRevision &&
@@ -678,49 +759,34 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
     })
     unsubs.push(messagesUnsub)
 
-    const applyAuctionEvent = (event: AuctionEventEnvelope) => {
+    const applyAuctionEvent = (event: AuctionEventEnvelope, isLive = false) => {
       const state = useAuctionStore.getState()
       const next = applyAuctionEventToState(state, event)
       if (!next.applied) {
         return
       }
 
-      // 타이머 스무딩 (Smoothing): 서버에서 받은 시간과 현재 클라이언트의 타이머 차이가 
-      // 임계값(예: 200ms) 이내라면 UI 튐을 방지하기 위해 갱신을 무시함
-      const currentTimerEndsAt = state.timerEndsAt
-      if (currentTimerEndsAt && next.timerEndsAt) {
-        const diff = Math.abs(new Date(currentTimerEndsAt).getTime() - new Date(next.timerEndsAt).getTime())
-        if (diff < 200) {
-          next.timerEndsAt = currentTimerEndsAt
-        }
-      }
+      // 종료 시각은 모든 화면이 같아야 하므로 서버 값을 오차 보정 없이 그대로 사용한다
       recordBidLatencyFromEvent(event, 'rtdb')
-      const timerSync = getTimerSyncState(event.serverCreatedAt, serverTimeOffset)
-      setLiveBid(next.liveBid)
-      setLotteryPlayer(next.lotteryPlayer)
-      setAuctionEventRevision(next.revision)
-        setRealtimeData({
-          players: next.players,
-          teams: next.teams,
-          timerEndsAt: next.timerEndsAt,
-          currentPlayerId: next.currentPlayerId,
-          sealedBid: next.sealedBid,
-          ...(next.timerEndsAt
-            ? timerSync
-            : { timerSyncStatus: 'SYNCED' as const, timerSyncLatencyMs: null }),
-        })
+      commitAppliedState(next, event)
+      // 접속 직후 받는 과거 이벤트는 지연이 아니므로 실시간 수신분만 지연을 측정한다
+      setRealtimeData(
+        isLive && next.timerEndsAt
+          ? getTimerSyncState(event.serverCreatedAt, getServerTimeOffset())
+          : TIMER_SYNCED,
+      )
       scheduleExpiryWakeUp(next.timerEndsAt, next.currentPlayerId, next.revision)
       triggerRecovery(next.timerEndsAt, next.currentPlayerId, next.revision)
     }
 
-    const applyAuctionEventHistory = (events: AuctionEventEnvelope[]) => {
+    const applyAuctionEventHistory = (events: AuctionEventEnvelope[], isLive = false) => {
       const nextEvents = [...events]
         .filter((event) => !!event?.eventId)
         .sort((a, b) => a.revision - b.revision)
 
       for (const event of nextEvents) {
         if (event.revision > useAuctionStore.getState().auctionEventRevision) {
-          applyAuctionEvent(event)
+          applyAuctionEvent(event, isLive)
         }
       }
     }
@@ -735,7 +801,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
               timerEndsAt: resolveTimerEndsAtFromDuration(event),
             }
           : event
-      applyAuctionEvent(resolved)
+      applyAuctionEvent(resolved, true)
     }
 
     const auctionEventRef = ref(rtdb, `signals/${roomId}/auctionEvent`)
@@ -786,7 +852,7 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
       if (!data) {
         return
       }
-      applyAuctionEventHistory(Object.values(data))
+      applyAuctionEventHistory(Object.values(data), true)
     })
     unsubs.push(() => auctionEventHistoryUnsub())
 
@@ -827,9 +893,11 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
     unsubs.push(() => latestMessageUnsub())
 
     return () => {
-      clearExpiryWakeUp()
+      disposeTimers()
       unsubs.forEach((unsub) => unsub())
       bidsUnsubRef.current?.()
+      bidsUnsubRef.current = null
+      currentPlayerIdRef.current = null
     }
   }, [
     roomId,
@@ -841,6 +909,10 @@ export function useFirebaseRealtime(roomId: string, effectiveRole?: Role | null)
     setMessages,
     appendMessage,
     setAuctionEventRevision,
-    serverTimeOffset,
   ])
+
+  // 시계 보정값이 바뀌면 구독은 유지하고 만료 예약만 새 시각으로 다시 잡는다
+  useEffect(() => {
+    rescheduleExpiryRef.current?.()
+  }, [serverTimeOffset])
 }

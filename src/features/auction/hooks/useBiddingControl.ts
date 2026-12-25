@@ -228,8 +228,43 @@ export function useBiddingControl({
     setLiveBid(optimisticLiveBid)
 
     // 남은 시간이 연장 기준 이하이면 즉시 낙관적 타이머 리셋 표시
-    if (shouldOptimisticallyResetTimer) {
-      setRealtimeData({ timerEndsAt: new Date(estimatedServerNow + EXTEND_DURATION_MS).toISOString() })
+    const optimisticTimerEndsAt = shouldOptimisticallyResetTimer
+      ? new Date(estimatedServerNow + EXTEND_DURATION_MS).toISOString()
+      : null
+    if (optimisticTimerEndsAt) {
+      setRealtimeData({ timerEndsAt: optimisticTimerEndsAt })
+    }
+
+    // 응답을 기다리는 동안 더 최신 상태가 도착했다면 이 입찰의 결과로 덮어쓰지 않는다
+    const revisionAtClick = useAuctionStore.getState().auctionEventRevision
+    const commitBidResult = (result: {
+      revision?: number
+      timerEndsAt?: string | null
+    }) => {
+      const currentRevision = useAuctionStore.getState().auctionEventRevision
+      const isStale = result.revision
+        ? currentRevision > result.revision
+        : currentRevision !== revisionAtClick
+      if (isStale) return
+      setLiveBid(optimisticLiveBid)
+      if (result.revision) setAuctionEventRevision(result.revision)
+      // 서버가 반환한 실제 종료 시간을 우선 사용
+      if (
+        result.timerEndsAt &&
+        result.timerEndsAt !== useAuctionStore.getState().timerEndsAt
+      ) {
+        setRealtimeData({ timerEndsAt: result.timerEndsAt })
+      }
+    }
+    // 내가 임시로 표시한 값이 그대로 남아 있을 때만 되돌린다
+    const rollbackOptimisticBid = () => {
+      const state = useAuctionStore.getState()
+      if (state.liveBid === optimisticLiveBid) {
+        setLiveBid(previousLiveBid ?? null)
+      }
+      if (optimisticTimerEndsAt && state.timerEndsAt === optimisticTimerEndsAt) {
+        setRealtimeData({ timerEndsAt: previousTimerEndsAt })
+      }
     }
 
     try {
@@ -241,21 +276,8 @@ export function useBiddingControl({
         resetTimer: shouldOptimisticallyResetTimer,
       })
       if (!directResult.error) {
-        const directTimerChanged =
-          !!directResult.timerEndsAt &&
-          directResult.timerEndsAt !== previousTimerEndsAt
-
-        setLiveBid(optimisticLiveBid)
+        commitBidResult(directResult)
         setBidAmount(finalAmount + BID_INCREMENT)
-        if (directResult.revision) {
-          setAuctionEventRevision(directResult.revision)
-        }
-        if (directTimerChanged) {
-          // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
-          setRealtimeData({
-            timerEndsAt: directResult.timerEndsAt,
-          })
-        }
         if (directResult.eventId) {
           recordAuctionLatencyMarker({
             eventId: directResult.eventId,
@@ -292,7 +314,10 @@ export function useBiddingControl({
             leaderToken,
             finalAmount,
             directResult.revision ?? useAuctionStore.getState().auctionEventRevision,
-          )
+          ).catch((error: unknown) => {
+            // 다른 화면은 room snapshot으로 수렴하므로 입찰 성공에는 영향이 없다
+            console.error('[auction] broadcastBidEvent failed', { roomId, error })
+          })
         }
         if (LATENCY_DEBUG) {
           console.info('[latency][client] placeBidDirect success', {
@@ -313,28 +338,11 @@ export function useBiddingControl({
       })
       const res = await placeBid(roomId, currentPlayer.id, teamId, finalAmount, leaderToken)
       if (res.error) {
-        setLiveBid(previousLiveBid ?? null)
-        if (shouldOptimisticallyResetTimer) {
-          setRealtimeData({ timerEndsAt: previousTimerEndsAt })
-        }
+        rollbackOptimisticBid()
         setBidError(res.error)
       } else {
-        const serverTimerChanged =
-          !!res.timerEndsAt &&
-          res.timerEndsAt !== previousTimerEndsAt
-
-        setLiveBid(optimisticLiveBid)
+        commitBidResult(res)
         setBidAmount(finalAmount + BID_INCREMENT)
-        if (res.revision) {
-          setAuctionEventRevision(res.revision)
-        }
-        if (serverTimerChanged) {
-          // 서버 응답 성공 시에도 서버가 반환한 실제 종료 시간을 우선 사용
-          setRealtimeData({
-            timerEndsAt: res.timerEndsAt,
-          })
-        }
-        // timerEndsAt은 RTDB/Firestore 폴백이 브라우저 클럭 기준으로 갱신 — 여기서 덮어쓰지 않음
         if (LATENCY_DEBUG) {
           console.info('[latency][client] placeBid success', {
             roomId,
@@ -345,10 +353,7 @@ export function useBiddingControl({
         }
       }
     } catch (error) {
-      setLiveBid(previousLiveBid ?? null)
-      if (shouldOptimisticallyResetTimer) {
-        setRealtimeData({ timerEndsAt: previousTimerEndsAt })
-      }
+      rollbackOptimisticBid()
       throw error
     } finally {
       setIsBidding(false)

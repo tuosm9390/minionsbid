@@ -14,6 +14,8 @@ interface UseAuctionControlProps {
 }
 
 const AWARD_GRACE_MS = 1_500
+const AWARD_MAX_ATTEMPTS = 3
+const AWARD_RETRY_DELAY_MS = 1_000
 
 export function useAuctionControl({
   roomId,
@@ -82,14 +84,28 @@ export function useAuctionControl({
     if (!stillActive) return
 
     awardLock.current = true
+    const timerAtStart = useAuctionStore.getState().timerEndsAt
     try {
-      const result = await awardPlayer(roomId, playerId, organizerToken)
-      if (result.error) {
-        console.error('[Auto-Award] 낙찰 처리 실패:', result.error)
-        alert(`낙찰 처리 오류: ${result.error}`)
+      for (let attempt = 1; attempt <= AWARD_MAX_ATTEMPTS; attempt += 1) {
+        let errorMessage: string | undefined
+        try {
+          errorMessage = (await awardPlayer(roomId, playerId, organizerToken)).error
+        } catch (err) {
+          errorMessage = err instanceof Error ? err.message : '알 수 없는 오류'
+        }
+        if (!errorMessage) return
+        console.error('[Auto-Award] 낙찰 처리 실패:', { attempt, errorMessage })
+        if (attempt === AWARD_MAX_ATTEMPTS) {
+          alert(`낙찰 처리 오류: ${errorMessage}`)
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, AWARD_RETRY_DELAY_MS * attempt))
+        // 기다리는 동안 다른 화면이 처리했거나 타이머가 바뀌었으면 중단
+        const isStillActive = playersRef.current.some(
+          p => p.id === playerId && p.status === 'IN_AUCTION',
+        )
+        if (!isStillActive || useAuctionStore.getState().timerEndsAt !== timerAtStart) return
       }
-    } catch (err) {
-      console.error('[Auto-Award] Server Action 예외:', err)
     } finally {
       awardLock.current = false
     }

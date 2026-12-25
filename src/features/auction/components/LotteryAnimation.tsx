@@ -9,7 +9,11 @@ import { useState, useEffect, useMemo, useRef } from "react";
 // the imperative `animate` function is imported from `motion`.
 import { motion, useReducedMotion } from "motion/react";
 import { animate } from "motion";
-import { Player } from "@/features/auction/store/useAuctionStore";
+import {
+  useAuctionStore,
+  type Player,
+} from "@/features/auction/store/useAuctionStore";
+import { getEstimatedServerNow } from "../utils/serverClock";
 import { getTierImage } from "../utils/display";
 import { cn } from "@/lib/utils";
 import { PixelIcon } from "@/components/ui/PixelIcon";
@@ -19,6 +23,8 @@ interface LotteryAnimationProps {
   candidates: Player[];
   targetPlayer: Player;
   showEventGameInfo?: boolean;
+  /** 추첨이 시작된 서버 시각. 늦게 받은 화면도 같은 시점에 끝나도록 경과분을 건너뛴다 */
+  startedAt?: string | null;
   onFinished?: () => void;
 }
 
@@ -31,6 +37,7 @@ export function LotteryAnimation({
   candidates,
   targetPlayer,
   showEventGameInfo = false,
+  startedAt = null,
   onFinished,
 }: LotteryAnimationProps) {
   const shouldReduceMotion = useReducedMotion();
@@ -103,6 +110,17 @@ export function LotteryAnimation({
     const startAnimation = async () => {
       if (!isMounted || !trackRef.current || !beltRef.current) return;
 
+      const startedAtMs = startedAt ? Date.parse(startedAt) : NaN;
+      const getElapsedMs = () =>
+        Math.max(
+          0,
+          getEstimatedServerNow(useAuctionStore.getState().serverTimeOffset) -
+            startedAtMs,
+        );
+      const isSynced = Number.isFinite(startedAtMs);
+      const elapsedSec = isSynced ? getElapsedMs() / 1000 : 0;
+      const isSpinOver = elapsedSec >= spinDuration;
+
       // 1. 초기 위치 설정 (화면 오른쪽 끝에서 시작하는 느낌)
       animate(trackRef.current, { x: 0 }, { duration: 0 });
 
@@ -123,10 +141,11 @@ export function LotteryAnimation({
         trackRef.current,
         { x: targetX },
         {
-          duration: spinDuration,
+          duration: isSpinOver ? 0 : spinDuration,
           ease: [0.15, 0, 0.15, 1], // Custom cubic-bezier for "conveyor stop" feel
         },
       );
+      if (elapsedSec > 0 && !isSpinOver) trackAnimation.time = elapsedSec;
 
       await trackAnimation;
       beltAnimation.stop();
@@ -152,7 +171,13 @@ export function LotteryAnimation({
         animate(shineRef.current, { opacity: [0, 0.8, 0] }, { duration: 0.6 });
       }
 
-      window.setTimeout(finishLottery, revealDelay);
+      const remainingRevealMs = isSynced
+        ? Math.min(
+            revealDelay,
+            Math.max(0, spinDuration * 1000 + revealDelay - getElapsedMs()),
+          )
+        : revealDelay;
+      window.setTimeout(finishLottery, remainingRevealMs);
     };
 
     startAnimation();
@@ -166,6 +191,7 @@ export function LotteryAnimation({
     spinDuration,
     revealDelay,
     shouldReduceMotion,
+    startedAt,
     targetPlayer,
   ]);
 

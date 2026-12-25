@@ -40,6 +40,7 @@ import {
   toTimestamp,
   queueSystemMessage,
   pruneAuctionEventHistory,
+  runInBackground,
   lockSealedBidRoundInternal,
   type AuctionRoomState,
 } from "./auctionFlowShared";
@@ -91,26 +92,20 @@ export async function broadcastBidEvent(
   });
 
   // RTDB 이벤트 먼저 발행 — 채팅·Firestore 기록과 독립적으로 타이머를 갱신한다
-  try {
-    await publishAuctionEvent(event);
-  } catch (error) {
-    console.error("[auction] broadcastBidEvent RTDB publish failed", {
-      roomId,
-      error,
-    });
-  }
+  await publishAuctionEvent(event);
 
   // Firestore last_auction_event 저장(onSnapshot fallback용) + 채팅은 독립 처리
-  getAuctionFirestore()
-    .collection("rooms")
-    .doc(roomId)
-    .update({ last_auction_event: event })
-    .catch((err) => {
-      console.error("[auction] last_auction_event update failed", {
-        roomId,
-        err,
-      });
-    });
+  // 그 사이 낙찰 등 더 최신 이벤트가 커밋됐으면 오래된 입찰로 덮어쓰지 않는다
+  runInBackground(
+    "last_auction_event update",
+    getAuctionFirestore().runTransaction(async (tx) => {
+      const freshRoom = (await tx.get(roomRef)).data() as
+        | AuctionRoomState
+        | undefined;
+      if (freshRoom?.auction_revision !== event.revision) return;
+      tx.update(roomRef, { last_auction_event: event });
+    }),
+  );
   queueSystemMessage(
     roomId,
     `💰 ${teamName}이 ${amount}P에 입찰했습니다!`,
@@ -278,19 +273,19 @@ export async function placeBid(
       await publishAuctionEvent(event);
       timerSignalSentAt = nowMs();
       // RTDB에 입찰 내역 저장 (fire-and-forget)
-      getAuctionServerServices()
-        .rtdb.ref(`bids/${roomId}/${playerId}/${event.eventId}`)
-        .set({
-          id: event.eventId,
-          room_id: roomId,
-          player_id: playerId,
-          team_id: teamId,
-          amount,
-          created_at: new Date().toISOString(),
-        })
-        .catch((err: unknown) =>
-          console.error("[auction] rtdb bid write failed", { roomId, err }),
-        );
+      runInBackground(
+        "rtdb bid write",
+        getAuctionServerServices()
+          .rtdb.ref(`bids/${roomId}/${playerId}/${event.eventId}`)
+          .set({
+            id: event.eventId,
+            room_id: roomId,
+            player_id: playerId,
+            team_id: teamId,
+            amount,
+            created_at: new Date().toISOString(),
+          }),
+      );
       queueSystemMessage(
         roomId,
         `💰 ${winningTeamName}이 ${amount}P에 입찰했습니다!`,
@@ -383,8 +378,8 @@ async function awardPlayerInternal(
       const roomData = (roomSnap.data() ?? {}) as AuctionRoomState;
       const timerEndsAt = roomData.timer_ends_at ?? null;
 
-      // 타이머가 아직 살아있으면 처리 안 함 (레이스 컨디션 방어)
-      if (timerEndsAt && timerEndsAt.toMillis() > Date.now()) return;
+      // 일시정지(타이머 없음) 중이거나 타이머가 살아있으면 처리 안 함 (레이스 컨디션 방어)
+      if (!timerEndsAt || timerEndsAt.toMillis() > Date.now()) return;
       // 멱등성: 이미 처리된 선수
       if (status === "SOLD" || status === "UNSOLD") return;
       if (roomData.current_player_id !== playerId) return;
@@ -476,10 +471,12 @@ async function awardPlayerInternal(
         pruneAuctionEventHistory(roomId, event.revision);
       }
       // RTDB 입찰 내역 정리 (fire-and-forget)
-      getAuctionServerServices()
-        .rtdb.ref(`bids/${roomId}/${playerId}`)
-        .remove()
-        .catch(() => {});
+      runInBackground(
+        "rtdb bids cleanup",
+        getAuctionServerServices()
+          .rtdb.ref(`bids/${roomId}/${playerId}`)
+          .remove(),
+      );
       if (msgContent) {
         queueSystemMessage(roomId, msgContent, event.eventId);
       }

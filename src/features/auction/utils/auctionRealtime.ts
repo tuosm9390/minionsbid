@@ -310,13 +310,15 @@ export function applyAuctionEventToState(
         event.currentPlayerId ?? event.player?.id ?? nextCurrentPlayerId
       nextTimerEndsAt = event.timerEndsAt ?? null
       nextLotteryPlayer = null
-      nextLiveBid = null
+      // 재개 시 서버가 보존한 최고 입찰을 그대로 이어받는다
+      nextLiveBid = event.liveBid ?? null
       nextSealedBid = { ...nextSealedBid, ...SEALED_BID_CLEARED }
       break
     case 'AUCTION_PAUSED':
       nextCurrentPlayerId =
         event.currentPlayerId ?? event.player?.id ?? nextCurrentPlayerId
       nextTimerEndsAt = event.timerEndsAt ?? null
+      nextLiveBid = event.liveBid ?? nextLiveBid
       break
     case 'BID_PLACED':
       nextCurrentPlayerId = event.currentPlayerId ?? nextCurrentPlayerId

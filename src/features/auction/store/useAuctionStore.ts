@@ -156,6 +156,8 @@ interface AuctionState {
 
   // 추첨 모달 상태 (Broadcast CLOSE_LOTTERY로 동기화)
   lotteryPlayer: Player | null
+  /** 추첨이 시작된 서버 시각 — 모든 화면의 추첨 연출을 같은 시점에 맞춘다 */
+  lotteryStartedAt: string | null
 
   // Actions
   setRoomContext: (roomId: string, role: Role, teamId?: string, roomAuthToken?: string) => void
@@ -220,6 +222,7 @@ export const useAuctionStore = create<AuctionState>((set) => ({
   timerSyncStatus: 'SYNCED',
   timerSyncLatencyMs: null,
   lotteryPlayer: null,
+  lotteryStartedAt: null,
 
   setRoomContext: (roomId, role, teamId, roomAuthToken) => set({
     roomId,

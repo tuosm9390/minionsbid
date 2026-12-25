@@ -150,6 +150,26 @@ describe("LotteryAnimation", () => {
     expect(nextOnFinished).toHaveBeenCalledTimes(1);
   });
 
+  it("늦게 추첨 신호를 받은 화면은 지난 연출을 건너뛰고 바로 완료한다", async () => {
+    vi.useFakeTimers();
+    const onFinished = vi.fn();
+
+    render(
+      <LotteryAnimation
+        candidates={[player]}
+        targetPlayer={player}
+        startedAt={new Date(Date.now() - 10_000).toISOString()}
+        onFinished={onFinished}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(screen.getByText("추첨 완료!")).toBeInTheDocument();
+    expect(onFinished).toHaveBeenCalledTimes(1);
+  });
+
   it("비공개 입찰 추첨 정보 표시 옵션이 켜지면 이벤트 게임 정보를 표시한다", () => {
     render(
       <LotteryAnimation
